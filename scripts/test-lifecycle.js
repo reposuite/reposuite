@@ -11,10 +11,24 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { execFileSync, spawnSync } = require('child_process');
+const { execFileSync, spawnSync, spawn } = require('child_process');
 
 // canonical CLI = the Rust binary (REPOSUITE_CLI override for CI layouts)
 const CLI = process.env.REPOSUITE_CLI || path.join(__dirname, '..', 'target', 'release', 'reposuite');
+// Source-level tests must never exercise a stale binary: when using the
+// repo-local CLI, build first — same convention as the Makefile `test`
+// target. Incremental cargo makes this cheap. An external REPOSUITE_CLI is
+// the caller's responsibility (CI may pin a prebuilt artifact). A failed
+// build stops here, before any scenario runs.
+if (!process.env.REPOSUITE_CLI) {
+  const b = spawnSync('cargo', ['build', '--release'],
+    { cwd: path.join(__dirname, '..'), encoding: 'utf8', timeout: 600000 });
+  if (b.error || b.status !== 0) {
+    console.error('lifecycle: cargo build --release failed — refusing to run scenarios against a possibly-stale binary');
+    if (b.stderr) console.error(b.stderr.trim().split('\n').slice(-8).join('\n'));
+    process.exit(2);
+  }
+}
 if (!require('fs').existsSync(CLI)) {
   console.error('lifecycle: Rust CLI not built at ' + CLI + ' — run: cargo build --release');
   process.exit(2);
@@ -81,15 +95,31 @@ function run(t, env, args) {
 // the event loop, so an in-process server could never answer the CLI.
 function startHealthServer() {
   const { spawn } = require('child_process');
+  // STRICT fixture, mirroring Relay's Host validation (ADR-006): Host must be
+  // exactly 127.0.0.1:<port> — bare "127.0.0.1" gets HTTP 421, so a portless
+  // Host bug in the CLI can never pass this fixture again.
   const src = `const http=require('http');const s=http.createServer((q,r)=>{
-    if(q.headers.authorization!=='Bearer testtoken'){r.writeHead(401);return r.end('{}');}
+    const port=s.address().port;
+    if(!['Bearer testtoken','Bearer malformed','Bearer negative','Bearer active'].includes(q.headers.authorization)){r.writeHead(401);return r.end('{}');}
+    if(q.headers.host!=='127.0.0.1:'+port){r.writeHead(421);return r.end('{}');}
     r.writeHead(200,{'content-type':'application/json'});
-    r.end(JSON.stringify({daemon:{apiVersion:2,activeSessions:0,sessionCount:0}}));});
+    const token=q.headers.authorization;
+    const daemon=token==='Bearer malformed' ? {apiVersion:2}
+      : token==='Bearer negative' ? {apiVersion:2,activeSessions:-1,sessionCount:0}
+      : token==='Bearer active' ? {apiVersion:2,activeSessions:1,sessionCount:1}
+      : {apiVersion:2,activeSessions:0,sessionCount:0};
+    r.end(JSON.stringify({daemon}));});
     s.listen(0,'127.0.0.1',()=>console.log(s.address().port));`;
   const child = spawn('node', ['-e', src], { stdio: ['ignore', 'pipe', 'inherit'] });
   return new Promise(resolve => {
     child.stdout.once('data', d => resolve({ port: parseInt(String(d).trim(), 10), child }));
   });
+}
+
+function seedRelayHealth(paths, port, token = 'testtoken') {
+  fs.mkdirSync(path.join(paths.rsr, 'config'), { recursive: true });
+  fs.writeFileSync(path.join(paths.rsr, 'config', 'api.token'), token, { mode: 0o600 });
+  fs.writeFileSync(path.join(paths.rsr, 'config', 'relay.json'), JSON.stringify({ listenPort: port }));
 }
 
 async function main() {
@@ -100,6 +130,7 @@ async function main() {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.1');
     pkgBin(t);
+    seedRelayHealth(paths, port);
     const r = run(t, { ...env, REPOSUITE_FAULT_INJECT: 'start' }, ['update-apply']);
     const cur = fs.readlinkSync(paths.current);
     const unit = fs.readFileSync(path.join(paths.units, 'reposuite-gateway.service'), 'utf8');
@@ -115,6 +146,7 @@ async function main() {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.1');
     pkgBin(t);
+    seedRelayHealth(paths, port);
     const r = run(t, { ...env, REPOSUITE_FAULT_INJECT: 'health' }, ['update-apply']);
     chk('health failure exits nonzero', r.status !== 0);
     chk('health failure restores previous version', path.basename(fs.readlinkSync(paths.current)) === '0.0.1');
@@ -126,9 +158,7 @@ async function main() {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.1');
     pkgBin(t);
-    fs.mkdirSync(path.join(paths.rsr, 'config'), { recursive: true });
-    fs.writeFileSync(path.join(paths.rsr, 'config', 'api.token'), 'testtoken', { mode: 0o600 });
-    fs.writeFileSync(path.join(paths.rsr, 'config', 'relay.json'), JSON.stringify({ listenPort: port }));
+    seedRelayHealth(paths, port);
     fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
     fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
     const r = run(t, env, ['update-apply']);
@@ -142,6 +172,7 @@ async function main() {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.1');
     pkgBin(t);
+    seedRelayHealth(paths, port);
     // shim: every non-is-active verb fails → the apply fails AND the
     // restore restart fails; CLI must report RECOVERY FAILED, not success.
     fs.writeFileSync(path.join(env.PATH.split(':')[0], 'systemctl'), `#!/bin/sh
@@ -164,6 +195,7 @@ esac
   {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.2');
+    seedRelayHealth(paths, port);
     // older version 0.0.1 present as rollback target
     const vOld = path.join(paths.data, 'reposuite', 'versions', '0.0.1', 'bin');
     fs.mkdirSync(vOld, { recursive: true });
@@ -172,6 +204,95 @@ esac
     const r = run(t, { ...env, REPOSUITE_FAULT_INJECT: 'start' }, ['rollback']);
     chk('rollback injected failure exits nonzero', r.status !== 0);
     chk('rollback failure keeps current version', path.basename(fs.readlinkSync(paths.current)) === '0.0.2');
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  // ---------- case 5: FIRST-INSTALL health failure removes cleanly (no restart-of-nothing) ----------
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const { env, paths } = setupEnv(t, '0.0.1');
+    // simulate first install: no previous version, no units, no current
+    fs.rmSync(path.join(paths.data, 'reposuite'), { recursive: true, force: true });
+    for (const u of ['reposuite-gateway.service', 'reposuite-relay.service'])
+      fs.rmSync(path.join(paths.units, u), { force: true });
+    fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
+    pkgBin(t);
+    const r = run(t, { ...env, REPOSUITE_FAULT_INJECT: 'health' }, ['setup']);
+    chk('first-install health failure exits nonzero', r.status !== 0);
+    chk('first-install failure does NOT report RECOVERY FAILED', !/RECOVERY FAILED/.test(r.stderr + r.stdout));
+    chk('first-install failure reports removal', /removed failed install|previous/.test(r.stderr + r.stdout));
+    chk('no activation left behind', !fs.existsSync(paths.current));
+    chk('unit files removed', !fs.existsSync(path.join(paths.units, 'reposuite-gateway.service')));
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  // ---------- case 6: delayed readiness still succeeds within the bounded poll ----------
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const { env, paths } = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    seedRelayHealth(paths, port);
+    fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
+    fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
+    const r = run(t, env, ['setup']);
+    chk('delayed-readiness setup exits zero', r.status === 0);
+    chk('activation recorded', fs.existsSync(paths.current));
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  // ---------- case 7: orphan daemons from a partial install are reaped before restart ----------
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const { env, paths } = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    // partial-install state: units+current gone, orphan daemon process running
+    for (const u of ['reposuite-gateway.service', 'reposuite-relay.service'])
+      fs.rmSync(path.join(paths.units, u), { force: true });
+    fs.rmSync(paths.current, { force: true });
+    const sleeper = path.join(paths.data, 'reposuite', 'versions', '0.0.1', 'bin', 'reposuite-gateway');
+    fs.copyFileSync('/bin/sleep', sleeper); fs.chmodSync(sleeper, 0o755);
+    const orphan = spawn(sleeper, ['600'], { detached: true }).pid;
+    seedRelayHealth(paths, port);
+    fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
+    fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
+    const r = run(t, env, ['setup']);
+    // dead child stays a zombie of this test process, so kill(pid,0) lies —
+    // /proc/<pid>/exe is the reliable liveness check.
+    chk('partial-install setup exits zero', r.status === 0);
+    chk('orphan daemon reaped', !fs.existsSync(`/proc/${orphan}/exe`));
+    chk('activation recorded after orphan reap', fs.existsSync(paths.current));
+    try { process.kill(orphan, 'SIGKILL'); } catch {}
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  // Unknown or malformed Relay state must never be interpreted as idle.
+  for (const mode of ['missing', 'malformed', 'negative', 'active']) {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const { env, paths } = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    if (mode !== 'missing') seedRelayHealth(paths, port, mode);
+    const r = run(t, env, ['update-apply']);
+    const expected = mode === 'active' ? /session\(s\) running/ : /Relay state unknown/;
+    chk(`${mode} Relay state defers update`, r.status !== 0 && expected.test(r.stderr + r.stdout));
+    chk(`${mode} state preserves current runtime`, path.basename(fs.readlinkSync(paths.current)) === '0.0.1');
+    const ver = execFileSync(CLI, ['version'], { encoding: 'utf8' }).trim();
+    chk(`${mode} state does not stage binaries`, !fs.existsSync(path.join(paths.data, 'reposuite', 'versions', ver)));
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const { env, paths } = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    seedRelayHealth(paths, port);
+    const ver = execFileSync(CLI, ['version'], { encoding: 'utf8' }).trim();
+    const staged = path.join(paths.data, 'reposuite', 'versions', ver, 'bin');
+    fs.mkdirSync(staged, { recursive: true });
+    fs.writeFileSync(path.join(staged, 'reposuite-gateway'), 'do not replace');
+    const r = run(t, env, ['update-apply']);
+    chk('existing version refuses overwrite', r.status !== 0 && /without overwriting/.test(r.stderr + r.stdout));
+    chk('existing version remains intact', fs.readFileSync(path.join(staged, 'reposuite-gateway'), 'utf8') === 'do not replace');
+    chk('existing version leaves current unchanged', path.basename(fs.readlinkSync(paths.current)) === '0.0.1');
     fs.rmSync(t, { recursive: true, force: true });
   }
 
