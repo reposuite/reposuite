@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
-const OWNED_UNITS: [&str; 2] = ["reposuite-gateway.service", "reposuite-relay.service"];
+const OWNED_BINS: [&str; 4] = ["reposuite-gateway", "reposuite-relay", "reposuite-stored", "reposuite-desk"];
+const OWNED_UNITS: [&str; 4] = ["reposuite-gateway.service", "reposuite-relay.service", "reposuite-stored.service", "reposuite-desk.service"];
 
 fn home() -> PathBuf { PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into())) }
 fn xdg(var: &str, def: &str) -> PathBuf {
@@ -208,8 +208,32 @@ fn write_units(p: &Paths, bin: &Path) {
         p.gateway.join("store").display(), p.socket.display());
     let rl = format!("[Unit]\nDescription=RepoSuite Relay (user)\nAfter=reposuite-gateway.service\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-relay serve\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
         p.root.display());
+    // Store provisioning: the installer owns the root mapping and socket
+    // layout — no handwritten config. The daemon roots live under the
+    // dist state root; Desk/Store discovery is the canonical REPOSUITE_HOME.
+    let store_dir = p.root.join("store");
+    let desk_root = store_dir.join("roots/desk");
+    mkdir700(&desk_root);
+    mkdir700(&store_dir.join("sock"));
+    let config_path = store_dir.join("config.json");
+    let mut config = fs::read_to_string(&config_path).ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({"roots":{}}));
+    let missing_desk_root = config.get("roots").and_then(|r| r.get("desk")).is_none();
+    if missing_desk_root {
+        config["roots"]["desk"] = serde_json::Value::String(desk_root.display().to_string());
+        let _ = fs::write(&config_path, serde_json::to_string(&config).unwrap_or_default());
+        let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+    }
+    let sd = format!("[Unit]\nDescription=RepoSuite Store (user)\nAfter=default.target\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-stored serve {} {}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
+        p.root.display(), store_dir.join("sock").display(), config_path.display());
+    let dk = format!("[Unit]\nDescription=RepoSuite Desk (user)\nAfter=reposuite-stored.service\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-desk serve\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
+        p.root.display());
     let _ = fs::write(p.units.join("reposuite-gateway.service"), gw);
     let _ = fs::write(p.units.join("reposuite-relay.service"), rl);
+    let _ = fs::write(p.units.join("reposuite-stored.service"), sd);
+    let _ = fs::write(p.units.join("reposuite-desk.service"), dk);
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
