@@ -17,6 +17,22 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 4] = ["reposuite-gateway", "reposuite-relay", "reposuite-stored", "reposuite-desk"];
 const OWNED_UNITS: [&str; 4] = ["reposuite-gateway.service", "reposuite-relay.service", "reposuite-stored.service", "reposuite-desk.service"];
 
+// Canonical RepoSuite home — the ONE resolver shared with the Go Store SDK
+// (client.ResolveHome): $REPOSUITE_HOME when set (must be absolute), else
+// ~/.reposuite. Installer, units, CLI and modules all resolve exactly this;
+// a relative override is refused because runtime identity must not depend on
+// the invoking working directory.
+fn reposuite_home() -> PathBuf {
+    match env::var("REPOSUITE_HOME") {
+        Ok(v) if !v.is_empty() => {
+            let p = PathBuf::from(&v);
+            if !p.is_absolute() { die("REPOSUITE_HOME is not absolute; runtime identity requires an absolute path"); }
+            p
+        }
+        _ => home().join(".reposuite"),
+    }
+}
+
 fn home() -> PathBuf { PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into())) }
 fn xdg(var: &str, def: &str) -> PathBuf {
     env::var(var).map(PathBuf::from).unwrap_or_else(|_| home().join(def))
@@ -203,15 +219,21 @@ fn running_sessions(p: &Paths) -> i64 {
 fn write_units(p: &Paths, bin: &Path) {
     let _ = fs::create_dir_all(&p.units);
     let b = bin.display();
+    // Runtime state lives under the canonical RepoSuite home (never inside the
+    // dist binary root); the resolved home is pinned into the units explicitly
+    // so services and the public CLI resolve identically with no manual exports.
+    let rs_home = reposuite_home();
+    mkdir700(&rs_home);
+    let rs_home_disp = rs_home.display();
     let gw = format!("[Unit]\nDescription=RepoSuite Gateway (user)\nAfter=default.target\n\n[Service]\nUMask=0077\nEnvironmentFile={}\nEnvironment=REPOSUITE_RSR_HOME={}\nEnvironment=REPOSUITE_GATEWAY_STATE={}\nExecStart={b}/reposuite-gateway serve --data-dir {} --socket {}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.env_file.display(), p.relay.display(), p.gateway.display(),
-        p.gateway.join("store").display(), p.socket.display());
+        p.env_file.display(), rs_home.join("relay").display(), rs_home.join("gateway").display(),
+        rs_home.join("gateway/store").display(), p.socket.display());
     let rl = format!("[Unit]\nDescription=RepoSuite Relay (user)\nAfter=reposuite-gateway.service\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-relay serve\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.root.display());
+        rs_home_disp);
     // Store provisioning: the installer owns the root mapping and socket
     // layout — no handwritten config. The daemon roots live under the
-    // dist state root; Desk/Store discovery is the canonical REPOSUITE_HOME.
-    let store_dir = p.root.join("store");
+    // canonical home; Desk/Store discovery is the canonical REPOSUITE_HOME.
+    let store_dir = rs_home.join("store");
     let desk_root = store_dir.join("roots/desk");
     mkdir700(&desk_root);
     mkdir700(&store_dir.join("sock"));
@@ -227,9 +249,9 @@ fn write_units(p: &Paths, bin: &Path) {
         let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
     }
     let sd = format!("[Unit]\nDescription=RepoSuite Store (user)\nAfter=default.target\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-stored serve {} {}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.root.display(), store_dir.join("sock").display(), config_path.display());
+        rs_home_disp, store_dir.join("sock").display(), config_path.display());
     let dk = format!("[Unit]\nDescription=RepoSuite Desk (user)\nAfter=reposuite-stored.service\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-desk serve\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.root.display());
+        rs_home_disp);
     let _ = fs::write(p.units.join("reposuite-gateway.service"), gw);
     let _ = fs::write(p.units.join("reposuite-relay.service"), rl);
     let _ = fs::write(p.units.join("reposuite-stored.service"), sd);
@@ -458,7 +480,7 @@ fn ancestor_violation(path: &Path) -> Option<String> {
 }
 
 fn preflight_path_trust(p: &Paths) {
-    let mut targets = vec![p.root.clone(), p.units.clone()];
+    let mut targets = vec![p.root.clone(), p.units.clone(), reposuite_home()];
     if let Some(parent) = p.socket.parent() { targets.push(parent.to_path_buf()); }
     for t in targets {
         if let Some(v) = ancestor_violation(&t) {
@@ -484,9 +506,10 @@ fn cmd_setup(p: &Paths) {
     let vdir = p.versions.join(VERSION).join("bin");
     mkdir700(&vdir);
     for f in OWNED_BINS { fs::copy(b.join(f), vdir.join(f)).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
-    mkdir700(&p.gateway); mkdir700(&p.relay);
-    mkdir700(&p.gateway.join("store"));   // SQLite store root (strict whitelist)
-    mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
+    let rs_home = reposuite_home();
+    mkdir700(&rs_home.join("gateway")); mkdir700(&rs_home.join("relay"));
+    mkdir700(&rs_home.join("gateway/store"));   // SQLite store root (strict whitelist)
+    mkdir700(&rs_home.join("gateway/cloud"));   // durable cloud identity/creds
     if let Some(parent) = p.socket.parent() { mkdir700(parent); }
     apply_runtime(p, VERSION, &vdir);
     ok(&format!("setup complete (v{VERSION}) — run 'reposuite doctor', then 'reposuite pair'"));
