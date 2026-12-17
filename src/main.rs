@@ -430,8 +430,47 @@ fn read_invite() -> String {
     invite
 }
 
+
+// A pre-existing ancestor of a runtime/state dir that is group/other-writable
+// makes the daemons fail closed with an opaque invalid_request (strict path
+// trust in gateway/store). Detect that here, before copying anything, and fail
+// with an actionable message. The installer never chmods pre-existing user
+// directories — it reports them. Missing components are no concern: setup runs
+// under a 077 umask, so anything the installer itself creates is owner-only.
+fn ancestor_violation(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    let comps: Vec<&Path> = path.ancestors().collect();
+    // skip the final target itself (installer mkdir700s it); validate the rest
+    for comp in comps.iter().skip(1) {
+        let md = match fs::metadata(comp) { Ok(m) => m, Err(_) => continue };
+        let mode = md.permissions().mode() & 0o7777;
+        let owner_ok = md.uid() == euid || md.uid() == 0;
+        let writable = mode & 0o022 != 0;
+        let sticky_root = md.uid() == 0 && mode & 0o1000 != 0;
+        if !owner_ok || (writable && !sticky_root) {
+            return Some(format!(
+                "{} (mode {:o}, uid {}) — group/other-writable or foreign-owned ancestors are refused by the runtime path trust; fix with 'chmod go-w {}' or point XDG_DATA_HOME at an owner-only tree",
+                comp.display(), mode, md.uid(), comp.display()));
+        }
+    }
+    None
+}
+
+fn preflight_path_trust(p: &Paths) {
+    let mut targets = vec![p.root.clone(), p.units.clone()];
+    if let Some(parent) = p.socket.parent() { targets.push(parent.to_path_buf()); }
+    for t in targets {
+        if let Some(v) = ancestor_violation(&t) {
+            die(&format!("unsafe install path: {v}"));
+        }
+    }
+}
+
 fn cmd_setup(p: &Paths) {
     let b = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
+    unsafe { libc::umask(0o077); }
+    preflight_path_trust(p);
     mkdir700(&p.root);
     migrate_legacy(p);
     let switching = current_version(p).map(|v| v != VERSION).unwrap_or(false);
