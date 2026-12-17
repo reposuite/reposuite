@@ -47,9 +47,12 @@ fn paths() -> Paths {
     let run = env::var("XDG_RUNTIME_DIR").map(PathBuf::from)
         .unwrap_or_else(|_| home().join(".reposuite/run"));
     let root = data.join("reposuite");
+    // Module state roots are the canonical home, never the dist binary root:
+    // binaries are versioned under `root`, runtime state under reposuite_home().
+    let rs = reposuite_home();
     Paths {
         versions: root.join("versions"), current: root.join("current"),
-        gateway: root.join("gateway"), relay: root.join("relay"),
+        gateway: rs.join("gateway"), relay: rs.join("relay"),
         env_file: root.join("gateway.env"), socket: run.join("reposuite/gateway.sock"),
         units: conf.join("systemd/user"), root,
     }
