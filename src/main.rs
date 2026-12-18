@@ -44,8 +44,7 @@ struct Paths {
 fn paths() -> Paths {
     let data = xdg("XDG_DATA_HOME", ".local/share");
     let conf = xdg("XDG_CONFIG_HOME", ".config");
-    let run = env::var("XDG_RUNTIME_DIR").map(PathBuf::from)
-        .unwrap_or_else(|_| home().join(".reposuite/run"));
+    let run = socket_run_dir(env::var("XDG_RUNTIME_DIR").ok(), reposuite_home());
     let root = data.join("reposuite");
     // Module state roots are the canonical home, never the dist binary root:
     // binaries are versioned under `root`, runtime state under reposuite_home().
@@ -57,6 +56,14 @@ fn paths() -> Paths {
         units: conf.join("systemd/user"), root,
     }
 }
+// Socket runtime dir: $XDG_RUNTIME_DIR when present, else `<canonical home>/run`.
+// The fallback must follow the canonical resolver (incl. an explicit REPOSUITE_HOME
+// override) — a systemd-less setup must never create competing state under the
+// default home. Pure for regression testing.
+fn socket_run_dir(xdg: Option<String>, canonical_home: PathBuf) -> PathBuf {
+    xdg.map(PathBuf::from).unwrap_or_else(|| canonical_home.join("run"))
+}
+
 fn die(msg: &str) -> ! { eprintln!("reposuite: {msg}"); std::process::exit(1) }
 fn ok(msg: &str) { println!("reposuite: {msg}") }
 fn mkdir700(p: &Path) { let _ = fs::create_dir_all(p); let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700)); }
@@ -979,6 +986,23 @@ fn main() {
 }
 
 #[cfg(test)]
+mod socket_run_tests {
+    use super::*;
+
+    #[test]
+    fn xdg_present_wins() {
+        assert_eq!(socket_run_dir(Some("/xdg".into()), PathBuf::from("/canon")), PathBuf::from("/xdg"));
+    }
+
+    #[test]
+    fn regression_systemdless_override_stays_in_canonical_home() {
+        // RS-EXECUTE-42 stray-state regression: without XDG_RUNTIME_DIR the
+        // socket dir must resolve inside the canonical home (which carries an
+        // explicit REPOSUITE_HOME override), never the default ~/.reposuite.
+        assert_eq!(socket_run_dir(None, PathBuf::from("/override-rh")), PathBuf::from("/override-rh/run"));
+    }
+}
+
 mod pair_option_tests {
     use super::*;
 
