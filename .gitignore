@@ -10,3 +10,7 @@ package-lock.json
 /packages/*/bin/
 /release-artifacts/
 /target/
+
+# RepoSuite owner policy: we do not use GitHub Actions or GitHub workflows.
+# Build/test in authorized VMs; GitHub stores source and prebuilt artifacts only.
+/.github/workflows/
