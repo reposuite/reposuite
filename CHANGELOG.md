@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Install the native Linux x64 CLI and services through npm. Run `reposuite setup` to configure user services without sudo.
+- Pair through a browser, including from a second device, or use a manual invite. Pairing now distinguishes a saved identity from an online connection.
+- Use `doctor` and `status` to diagnose service health. Failed first installs clean up partial services.
+- Apply updates with rollback support. Updates wait when sessions are active or Relay state is unknown.
+
 ## 0.3.0-beta.4
 
 - Add optional pairing label and Gateway Key suggestions.
