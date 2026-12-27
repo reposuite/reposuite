@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
 mod supervisor;
+mod upgrade;
 const OWNED_UNITS: [&str; 1] = ["reposuited.service"];
 const OLD_UNITS: [&str; 2] = ["reposuite-gateway.service", "reposuite-relay.service"];
 
@@ -205,7 +206,7 @@ fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
     fs::rename(tmp, bin.join(name))
 }
 
-fn write_unit(p: &Paths, bin: &Path) -> std::io::Result<()> {
+fn write_unit(p: &Paths, bin: &Path, mode: &str) -> std::io::Result<()> {
     fs::create_dir_all(&p.units)?;
     let unit = format!(r#"[Unit]
 Description=RepoSuite Gateway and Relay (user)
@@ -215,7 +216,7 @@ UMask=0077
 EnvironmentFile={}
 Environment="XDG_DATA_HOME={}"
 Environment="XDG_RUNTIME_DIR={}"
-ExecStart="{}/reposuite" supervise
+ExecStart="{}/reposuite" {mode}
 KillMode=mixed
 Restart=on-failure
 RestartSec=3
@@ -344,8 +345,8 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
     all
 }
 // Require a responding local API even before pairing or cloud connectivity.
-fn health_wait(p: &Paths) -> bool {
-    if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
+fn health_wait(p: &Paths, inject: bool) -> bool {
+    if inject && env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let last = loop {
         let missing = if cloud_status(p).is_none() { "gateway /v1/cloud/status probe" }
@@ -359,13 +360,37 @@ fn health_wait(p: &Paths) -> bool {
     eprintln!("reposuite: health check timed out waiting for {last}");
     false
 }
-fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
+enum Activation { Setup, Update, Rollback }
+
+fn apply_runtime(p: &Paths, version: &str, bin: &Path, action: Activation) {
     if !systemd_ok() { die("systemd --user unavailable — staged only, activation skipped"); }
     let snap = snapshot(p);
+    let gated = !matches!(action, Activation::Rollback) && p.gateway.join("store/host.sqlite3")
+        .try_exists().unwrap_or_else(|e| die(&format!("cannot inspect gateway store: {e}")));
+    let id = std::process::id().to_string();
+    let check = upgrade::private_paths(&id);
+    let migration = std::cell::OnceCell::<upgrade::Migration>::new();
     let fail = |msg: &str| -> ! {
         eprintln!("reposuite: {msg} — restoring previous runtime");
+        if let Some(m) = migration.get() {
+            if !svc("stop", &OWNED_UNITS) || !owned_pids(p).is_empty() {
+                die("RECOVERY FAILED — cannot establish quiescence");
+            }
+            let _ = fs::remove_dir_all(&check.root);
+            m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED — gateway restore: {e}")));
+        }
+        if migration.get().is_some() {
+            // A crash loop may have hit systemd's start limit.
+            let _ = svc("reset-failed", &OWNED_UNITS);
+        }
         if !restore(p, &snap) {
             die(&format!("RECOVERY FAILED — manual intervention required (previous: {})", snap.version.clone().unwrap_or_else(|| "none".into())));
+        }
+        if migration.get().is_some() && !snap.active.is_empty() && !health_wait(p, false) {
+            die("RECOVERY FAILED — previous services did not become ready");
+        }
+        if matches!(action, Activation::Update) {
+            fs::remove_dir_all(p.versions.join(version)).unwrap_or_else(|e| die(&format!("failed stage cleanup: {e}")));
         }
         ok(&format!("previous runtime restored{}", snap.version.as_ref().map(|v| format!(" ({v})")).unwrap_or_default()));
         std::process::exit(1)
@@ -380,9 +405,9 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
         if !svc("disable", &["--now", old]) { fail("cannot retire old user service"); }
         if fs::remove_file(path).is_err() { fail("cannot remove old unit"); }
     }
-    if activate(p, version).is_err() { fail("activation error"); }
-    if write_unit(p, bin).is_err() { fail("cannot write service configuration"); }
-    if !cmd_ok("systemctl", &["--user", "daemon-reload"]) { fail("daemon-reload failed"); }
+    if p.units.join(OWNED_UNITS[0]).exists() && !svc("stop", &OWNED_UNITS) {
+        fail("cannot stop previous supervisor");
+    }
     // Orphans from a previous partial install hold the socket/port and would
     // defeat the new units' bind — reap them before restart. Scoped strictly
     // to executables inside this installation's versioned tree.
@@ -392,15 +417,38 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
         // Bounded failure path: any survivor would still hold the socket/port.
         if !owned_pids(p).is_empty() { fail("could not terminate orphan processes"); }
     }
+    let mode = if gated { format!("supervise-check {id}") } else { "supervise".into() };
+    if activate(p, version).is_err() { fail("activation error"); }
+    if write_unit(p, bin, &mode).is_err() { fail("cannot write service configuration"); }
+    if !cmd_ok("systemctl", &["--user", "daemon-reload"]) { fail("daemon-reload failed"); }
     // enable only installs symlinks — it does NOT start units. Restart them
     // (start if not running) so the NEW binaries actually execute, then
     // verify the supervisor is active before health polling.
     let units = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
     if !svc("enable", &units) { fail("service enable failed"); }
+    if gated {
+        if fs::DirBuilder::new().mode(0o700).create(&check.root).is_err() { fail("cannot isolate readiness check"); }
+        mkdir700(&check.gateway);
+        mkdir700(&check.relay);
+        migration.get_or_init(|| upgrade::Migration::begin(p)
+            .unwrap_or_else(|e| fail(&format!("snapshot inspection: {e}"))));
+    }
     if !svc("restart", &units) { fail("service start failed"); }
     for u in units { if !is_active(u) { fail("service did not become active"); } }
     if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("start") { fail("injected service failure"); }
-    if !health_wait(p) { fail("health verification failed"); }
+    if !health_wait(if gated { &check } else { p }, true) { fail("health verification failed"); }
+    if gated {
+        if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("before-admission") { fail("injected before admission"); }
+        if !svc("stop", &units) || !owned_pids(p).is_empty() { fail("cannot stop readiness check"); }
+        let _ = fs::remove_dir_all(&check.root);
+        if write_unit(p, bin, "supervise").is_err() || !cmd_ok("systemctl", &["--user", "daemon-reload"]) {
+            fail("cannot prepare admission");
+        }
+        // A start request may admit writes even if systemctl loses its reply.
+        if !svc("start", &units) || !health_wait(p, false) {
+            die("public start failed — automatic rollback disabled, inspect reposuited.service");
+        }
+    }
 }
 
 // ---- protected invite input: /dev/tty with echo disabled, always restored ----
@@ -470,7 +518,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     mkdir700(&p.gateway.join("store"));   // SQLite store root (strict whitelist)
     mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
     if let Some(parent) = p.socket.parent() { mkdir700(parent); }
-    apply_runtime(p, VERSION, &vdir);
+    apply_runtime(p, VERSION, &vdir, Activation::Setup);
     if quiet { return; }
     ok(&format!("setup complete (v{VERSION})"));
     let stdin = std::io::stdin();
@@ -838,7 +886,7 @@ fn cmd_update_apply(p: &Paths) {
         .unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
     for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
     stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
-    apply_runtime(p, VERSION, &vdir);
+    apply_runtime(p, VERSION, &vdir, Activation::Update);
     ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
 }
 
@@ -854,7 +902,7 @@ fn cmd_rollback(p: &Paths) {
         if s > 0 { die(&format!("{s} agent session(s) running — stop them first")); }
         die("Relay state unknown — refusing rollback (fail closed)");
     }
-    apply_runtime(p, &target, &p.versions.join(&target).join("bin"));
+    apply_runtime(p, &target, &p.versions.join(&target).join("bin"), Activation::Rollback);
     ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
 }
 
@@ -1032,8 +1080,18 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let _lock = match sub.as_slice() {
+        ["setup", ..] | ["update", "apply"] | ["update-apply" | "rollback" | "start" | "stop" | "restart" | "uninstall" | "purge-state" | "migrate", ..] => {
+            if !p.root.exists() { mkdir700(&p.root); }
+            Some(upgrade::lock(&p))
+        }
+        _ => None,
+    };
     match sub.as_slice() {
-        ["supervise"] => supervisor::run(&p).unwrap_or_else(|e| die(&e.to_string())),
+        ["supervise-check", id] if id.parse::<u32>().is_ok() => {
+            supervisor::run(&upgrade::private_paths(id), &p.gateway.join("store"), true).unwrap_or_else(|e| die(&e.to_string()))
+        }
+        ["supervise"] => supervisor::run(&p, &p.gateway.join("store"), false).unwrap_or_else(|e| die(&e.to_string())),
         ["setup"] => cmd_setup(&p, false),
         ["setup", "--quiet" | "-q"] => cmd_setup(&p, true),
         ["pair", "--cancel"] => match cloud_pair_cancel(&p) {

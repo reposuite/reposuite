@@ -64,7 +64,7 @@ impl Worker {
     }
 }
 
-pub fn run(p: &Paths) -> io::Result<()> {
+pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         if unsafe { libc::signal(signal, shutdown as *const () as libc::sighandler_t) }
             == libc::SIG_ERR
@@ -76,6 +76,9 @@ pub fn run(p: &Paths) -> io::Result<()> {
     let bin = exe.parent().unwrap();
     let mut workers = OWNED_BINS.map(|name| {
         let mut command = Command::new(bin.join(name));
+        if private {
+            command.env_clear().env("HOME", &p.root).env("PATH", "/usr/bin:/bin");
+        }
         command.arg("serve").process_group(0);
         Worker {
             name,
@@ -90,7 +93,7 @@ pub fn run(p: &Paths) -> io::Result<()> {
         .env("REPOSUITE_RSR_HOME", &p.relay)
         .env("REPOSUITE_GATEWAY_STATE", &p.gateway)
         .arg("--data-dir")
-        .arg(p.gateway.join("store"))
+        .arg(store)
         .arg("--socket")
         .arg(&p.socket);
     workers[1]
