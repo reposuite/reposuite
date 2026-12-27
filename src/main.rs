@@ -598,6 +598,12 @@ fn cloud_pair_status(p: &Paths) -> Result<Option<serde_json::Value>, String> {
         return Ok(None);
     };
     if status >= 500 || status == 429 { return Ok(None); }
+    if status == 409 {
+        let response: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_| "invalid gateway response (HTTP 409)")?;
+        if response["error"]["code"] == "pair_connecting" { return Ok(None); }
+        return Err(pair_error(status, &response));
+    }
     parse_pair_response(status, &raw).map(Some)
 }
 

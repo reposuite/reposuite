@@ -187,9 +187,10 @@ fn test_gateway_rejects_production_link_without_displaying_it() {
 }
 
 #[test]
-fn status_conflict_stops_polling_with_recovery_steps() {
+fn status_retries_connecting_then_stops_on_recovery_conflict() {
     let mut g = Gateway::start("status-conflict", "{}");
     g.begin(600);
+    g.conflict("POST /v1/cloud/pair-status", "pair_connecting");
     g.conflict("POST /v1/cloud/pair-status", "pair_recovery_required");
     let out = g.finish(1);
     assert!(
