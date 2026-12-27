@@ -26,10 +26,12 @@ Leave sign-in and approval to the owner.
 ### 1. On the machine running the Gateway
 
 Use Linux x64 with Node.js 18 or later, npm and a working user systemd
-session. Run the following as the intended OS user.
+session. Use the **beta** channel for this pilot. The current `latest` release
+(0.1.0) lacks `setup` and `pair`. Run these commands as the intended OS user.
 
 ```bash
-npm install -g reposuite
+npm install -g reposuite@beta
+reposuite --version
 reposuite setup
 reposuite status
 ```
@@ -89,7 +91,7 @@ reposuite-gateway project bind-workspace --project <key> --path /abs/checkout --
 ## Update / rollback
 
 ```bash
-npm update -g reposuite
+npm install -g reposuite@beta
 reposuite update apply            # activates the installed version — defers while agent sessions run
 reposuite rollback                # re-activate the previous runtime version
 ```
