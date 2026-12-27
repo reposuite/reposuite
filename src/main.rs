@@ -430,15 +430,38 @@ fn cmd_setup(p: &Paths) {
     ok(&format!("setup complete (v{VERSION}) — run 'reposuite doctor', then 'reposuite pair'"));
 }
 
-fn paired(p: &Paths) -> bool {
-    // durable identity = non-empty gateway key AND credential; an
-    // unclaimed file (pre-claim epoch state) must never block pairing.
-    fs::read_to_string(p.gateway.join("cloud/gateway.json")).ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|j| {
-            let nonempty = |k: &str| j.get(k).and_then(|v| v.as_str()).map(|v| !v.is_empty()).unwrap_or(false);
-            nonempty("gateway") && nonempty("credential")
-        }).unwrap_or(false)
+fn cloud_endpoint(p: &Paths) -> String {
+    env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL")).ok()
+        .or_else(|| fs::read_to_string(&p.env_file).ok()?.lines()
+            .find_map(|line| line.strip_prefix("REPOSUITE_CLOUD_WSS=").map(str::to_owned)))
+        .unwrap_or_default()
+}
+
+#[derive(PartialEq)]
+enum Binding { Missing, Pending, Durable }
+
+fn binding(p: &Paths) -> Binding {
+    let state = fs::read_to_string(p.gateway.join("cloud/gateway.json")).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default();
+    let field = |k: &str| state[k].as_str().unwrap_or("");
+    if !field("gateway").is_empty() && !field("credential").is_empty() {
+        Binding::Durable
+    } else if !field("pending_invite").is_empty() && !field("invite_server").is_empty()
+        && field("invite_server") == cloud_endpoint(p) {
+        Binding::Pending
+    } else {
+        Binding::Missing
+    }
+}
+
+fn resume_pairing(p: &Paths, claimed: bool) {
+    match binding(p) {
+        Binding::Missing if claimed => die("pairing recovery required: invite already claimed but no local invite or credentials found. Run 'reposuite pair' again"),
+        Binding::Missing => return,
+        Binding::Pending => println!("reposuite: saved invite found — waiting for gateway hello"),
+        Binding::Durable => {}
+    }
+    std::process::exit(wait_paired_online(p));
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -518,21 +541,17 @@ fn open_browser(url: &str) {
 // 2 = durable identity claimed but connectivity not yet observed (pairing
 // itself succeeded — not a failure, but NOT full success either).
 fn wait_paired_online(p: &Paths) -> i32 {
-    let mut paired_seen = false;
-    let mut last: Option<serde_json::Value> = None;
     for _ in 0..30 {
-        if let Some(s) = cloud_status(p) {
-            last = Some(s.clone());
-            if s.get("paired").and_then(|v| v.as_bool()) == Some(true) { paired_seen = true; break; }
-        }
+        if binding(p) == Binding::Durable { break; }
         std::thread::sleep(Duration::from_millis(500));
     }
-    if !paired_seen { die("pairing did not produce durable gateway identity (expired/refused?)"); }
-    let key = last.as_ref().and_then(|s| s.get("gateway_key")).and_then(|v| v.as_str()).unwrap_or("?").to_string();
-    ok(&format!("paired (gateway {key}) — waiting for authenticated cloud"));
+    if binding(p) != Binding::Durable {
+        die("gateway hello has not established durable credentials — check 'reposuite status'");
+    }
+    ok("durably paired — checking authenticated cloud connectivity");
     for _ in 0..20 {
         if let Some(s) = cloud_status(p) {
-            if s.get("online").and_then(|v| v.as_bool()) == Some(true) {
+            if s["paired"] == true && s["online"] == true {
                 ok("cloud ONLINE (authenticated WSS)");
                 return 0;
             }
@@ -544,11 +563,24 @@ fn wait_paired_online(p: &Paths) -> i32 {
     2
 }
 
-fn pair_instructions(begin: &serde_json::Value) -> Result<(&str, &str, Option<u64>), &'static str> {
+fn valid_pair_url(raw: &str, endpoint: &str, id: &str) -> bool {
+    let (Ok(link), Ok(server)) = (url::Url::parse(raw), url::Url::parse(endpoint)) else { return false; };
+    let mut ids = link.query_pairs().filter(|(k, _)| k == "r");
+    server.scheme() == "wss" && link.scheme() == "https" && raw.starts_with("https://")
+        && !raw.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        && link.username().is_empty() && link.password().is_none()
+        && link.host() == server.host() && link.port_or_known_default() == server.port_or_known_default()
+        && link.path() == "/pair" && link.fragment().is_none()
+        && ids.next().is_some_and(|(_, value)| value == id) && ids.next().is_none()
+}
+
+fn pair_instructions<'a>(begin: &'a serde_json::Value, endpoint: &str) -> Result<(&'a str, &'a str, Option<u64>), &'static str> {
     let required = |field: &str| begin.get(field).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
     let url = required("verification_url_complete")
         .ok_or("incomplete server response: missing verification_url_complete")?;
     let code = required("user_code").ok_or("incomplete server response: missing user_code")?;
+    let id = required("pair_id").ok_or("incomplete server response: missing pair_id")?;
+    if !valid_pair_url(url, endpoint, id) { return Err("invalid pairing URL for configured Control or pair_id"); }
     Ok((url, code, begin.get("expires_in").and_then(|v| v.as_u64())))
 }
 
@@ -559,7 +591,7 @@ extern "C" fn interrupt_pair(_: libc::c_int) {
 }
 
 fn cmd_pair(p: &Paths, opts: &PairOptions) {
-    if paired(p) { ok("already paired — revocation is a Control-side action"); return; }
+    resume_pairing(p, false);
     // Browser device-authorization flow (ADR-PAIR-001): the gateway daemon
     // owns the device_secret — it is never in argv/env/history here.
     // Only set a flag in the signal handler. Cancel over the socket in normal code.
@@ -569,7 +601,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         Ok(v) => v,
         Err(e) => die(&format!("cannot start browser pairing: {e} (use 'reposuite pair --invite' for manual pairing)")),
     };
-    let (url, code, expiry) = pair_instructions(&begin).unwrap_or_else(|msg| {
+    let (url, code, expiry) = pair_instructions(&begin, &cloud_endpoint(p)).unwrap_or_else(|msg| {
         cloud_pair_cancel(p);
         die(msg)
     });
@@ -600,6 +632,10 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         }
         if let Some(s) = cloud_pair_status(p) {
             match s.get("status").and_then(|v| v.as_str()).unwrap_or("unknown") {
+                "claimed" => {
+                    unsafe { libc::signal(libc::SIGINT, previous); }
+                    resume_pairing(p, true);
+                }
                 // The daemon reports authorized only after handing the invite to hello.
                 "approved" | "authorized" => {
                     unsafe { libc::signal(libc::SIGINT, previous); }
@@ -608,16 +644,14 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
                 "cancelled" => die("pairing cancelled"),
                 "denied" => die("pairing denied"),
                 "expired" => die("pairing request expired — run 'reposuite pair' again"),
-                _ => {} // pending | throttled | unknown | claimed (daemon
-                        // still delivering the claimed invite locally — keep
-                        // polling; it reports authorized once delivered)
+                _ => {} // pending | throttled | unknown
             }
         }
     }
 }
 
 fn cmd_pair_manual(p: &Paths) {
-    if paired(p) { ok("already paired — revocation is a Control-side action"); return; }
+    resume_pairing(p, false);
     let invite = read_invite();
     match cloud_pair(p, &invite) {
         Ok(_) => ok("invite accepted — waiting for the cloud handshake"),
@@ -661,11 +695,13 @@ fn cmd_status(p: &Paths) {
         println!("{:<24} {}", n, if is_active(n) { "active" } else { "inactive" });
     }
     let cs = cloud_status(p);
-    let paired = cs.as_ref().and_then(|c| c.get("paired")).and_then(|v| v.as_bool()).unwrap_or(false);
-    let online = cs.as_ref().and_then(|c| c.get("online")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let durable = binding(p) == Binding::Durable;
+    let online = match cs.as_ref().and_then(|c| c["online"].as_bool()) {
+        Some(true) => "yes", Some(false) => "no", None => "unknown",
+    };
     let key = cs.as_ref().and_then(|c| c.get("gateway_key")).and_then(|v| v.as_str());
-    println!("paired:                 {}", if paired { "yes" } else { "no" });
-    println!("cloud online:           {}{}", if online { "yes" } else { "no" }, key.map(|k| format!("  ({k})")).unwrap_or_default());
+    println!("durably paired:         {}", if durable { "yes" } else { "no" });
+    println!("cloud online:           {}{}", online, key.map(|k| format!("  ({k})")).unwrap_or_default());
     println!("activated version:      {}", current_version(p).unwrap_or_else(|| "none".into()));
 }
 
@@ -931,17 +967,30 @@ mod pair_tests {
 
     #[test]
     fn required_pair_instructions() {
+        let endpoint = "wss://test.invalid/gateway";
         let url = "https://test.invalid/pair?r=a%2Fb&x=1";
         let begin = serde_json::json!({
-            "verification_url_complete": url, "user_code": "ABCD-EFGH", "expires_in": 120
+            "pair_id": "a/b", "verification_url_complete": url, "user_code": "ABCD-EFGH", "expires_in": 120
         });
-        assert_eq!(pair_instructions(&begin), Ok((url, "ABCD-EFGH", Some(120))));
-        for field in ["verification_url_complete", "user_code"] {
+        assert_eq!(pair_instructions(&begin, endpoint), Ok((url, "ABCD-EFGH", Some(120))));
+        for field in ["verification_url_complete", "user_code", "pair_id"] {
             let mut incomplete = begin.clone();
             incomplete.as_object_mut().unwrap().remove(field);
-            assert!(pair_instructions(&incomplete).unwrap_err().contains(field));
+            assert!(pair_instructions(&incomplete, endpoint).unwrap_err().contains(field));
             incomplete[field] = "  ".into();
-            assert!(pair_instructions(&incomplete).unwrap_err().contains(field));
+            assert!(pair_instructions(&incomplete, endpoint).unwrap_err().contains(field));
+        }
+    }
+
+    #[test]
+    fn reject_untrusted_pair_links() {
+        for url in [
+            "https://app.reposuite.com/pair?r=id", "http://test.invalid/pair?r=id",
+            "https://test.invalid:8443/pair?r=id", "https://test.invalid/other?r=id",
+            "https://test.invalid/pair?r=other", "https://test.invalid/pair",
+            "https://test.invalid/pair?r=id&r=other",
+        ] {
+            assert!(!valid_pair_url(url, "wss://test.invalid/gateway", "id"));
         }
     }
 

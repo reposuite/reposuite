@@ -1,0 +1,164 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Gateway(PathBuf, UnixListener, Child);
+
+impl Gateway {
+    fn start(name: &str, state: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("rs-{}-{name}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("reposuite");
+        fs::create_dir_all(dir.join("gateway/cloud")).unwrap();
+        fs::write(dir.join("gateway/cloud/gateway.json"), state).unwrap();
+        fs::write(
+            dir.join("gateway.env"),
+            "REPOSUITE_CLOUD_WSS=wss://test.invalid/gateway\n",
+        )
+        .unwrap();
+        let socket = UnixListener::bind(dir.join("gateway.sock")).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_reposuite"))
+            .arg("pair")
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("XDG_DATA_HOME", &root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self(root, socket, child)
+    }
+
+    fn reply(&self, route: &str, body: &str) {
+        let start = Instant::now();
+        let mut conn = loop {
+            if let Ok((conn, _)) = self.1.accept() {
+                break conn;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "expected {route}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut buf = [0; 4096];
+        let n = conn.read(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(route));
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    }
+
+    fn begin(&self, seconds: u64) {
+        self.reply(
+            "POST /v1/cloud/pair-begin",
+            &serde_json::json!({
+                "pair_id":"id","verification_url_complete":"https://test.invalid/pair?r=id",
+                "user_code":"ABC", "expires_in": seconds
+            })
+            .to_string(),
+        );
+    }
+
+    fn finish(&mut self, code: i32) -> String {
+        let start = Instant::now();
+        while self.2.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.2.wait().unwrap().code(), Some(code));
+        let mut output = String::new();
+        self.2
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        self.2
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        output
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.2.kill();
+        let _ = self.2.wait();
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn ctrl_c_cancels() {
+    let mut g = Gateway::start("interrupt", "{}");
+    g.begin(600);
+    unsafe {
+        assert_eq!(libc::kill(g.2.id() as i32, libc::SIGINT), 0);
+    }
+    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    assert!(g.finish(1).contains("interrupted"));
+}
+
+#[test]
+fn expiry_stops_before_poll() {
+    let mut g = Gateway::start("expiry", "{}");
+    g.begin(1);
+    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    assert!(g.finish(1).contains("timed out"));
+}
+
+#[test]
+fn claimed_without_credentials_fails_immediately() {
+    let mut g = Gateway::start("lost", "{}");
+    g.begin(600);
+    g.reply("POST /v1/cloud/pair-status", r#"{"status":"claimed"}"#);
+    assert!(g.finish(1).contains("recovery required"));
+}
+
+const DURABLE: &str = r#"{"gateway":"gw","credential":"secret"}"#;
+
+#[test]
+fn restart_waits_for_saved_invite_without_resubmitting() {
+    let mut g = Gateway::start(
+        "resume",
+        r#"{"pending_invite":"inv_id.secret","invite_server":"wss://test.invalid/gateway"}"#,
+    );
+    let mut line = String::new();
+    use std::io::BufRead;
+    std::io::BufReader::new(g.2.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("saved invite"));
+    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
+    assert!(g.finish(0).contains("ONLINE"));
+}
+
+#[test]
+fn restart_checks_connectivity_for_durable_credentials() {
+    let mut g = Gateway::start("durable", DURABLE);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":false}"#);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
+    assert!(g.finish(0).contains("durably paired"));
+}
+
+#[test]
+fn test_gateway_rejects_production_link_without_displaying_it() {
+    let mut g = Gateway::start("origin", "{}");
+    g.reply("POST /v1/cloud/pair-begin", r#"{"pair_id":"id","verification_url_complete":"https://app.reposuite.com/pair?r=id","user_code":"ABC","expires_in":600}"#);
+    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    let output = g.finish(1);
+    assert!(output.contains("invalid pairing URL"));
+    assert!(!output.contains("app.reposuite.com"));
+}
