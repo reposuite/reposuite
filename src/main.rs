@@ -11,7 +11,8 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
@@ -543,31 +544,68 @@ fn wait_paired_online(p: &Paths) -> i32 {
     2
 }
 
+fn pair_instructions(begin: &serde_json::Value) -> Result<(&str, &str, Option<u64>), &'static str> {
+    let required = |field: &str| begin.get(field).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let url = required("verification_url_complete")
+        .ok_or("incomplete server response: missing verification_url_complete")?;
+    let code = required("user_code").ok_or("incomplete server response: missing user_code")?;
+    Ok((url, code, begin.get("expires_in").and_then(|v| v.as_u64())))
+}
+
+static PAIR_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn interrupt_pair(_: libc::c_int) {
+    PAIR_INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
 fn cmd_pair(p: &Paths, opts: &PairOptions) {
     if paired(p) { ok("already paired — revocation is a Control-side action"); return; }
     // Browser device-authorization flow (ADR-PAIR-001): the gateway daemon
     // owns the device_secret — it is never in argv/env/history here.
+    // Only set a flag in the signal handler. Cancel over the socket in normal code.
+    let previous = unsafe { libc::signal(libc::SIGINT, interrupt_pair as *const () as libc::sighandler_t) };
+    if previous == libc::SIG_ERR { die("cannot install pairing interrupt handler"); }
     let begin = match cloud_pair_begin(p, opts) {
         Ok(v) => v,
         Err(e) => die(&format!("cannot start browser pairing: {e} (use 'reposuite pair --invite' for manual pairing)")),
     };
-    let code = begin.get("user_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    // verification_url_complete carries the opaque browser-facing handle —
-    // the normal desktop flow needs NO manual code entry.
-    let url = begin.get("verification_url_complete").and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "https://app.reposuite.com/pair".into());
+    let (url, code, expiry) = pair_instructions(&begin).unwrap_or_else(|msg| {
+        cloud_pair_cancel(p);
+        die(msg)
+    });
     println!("reposuite: open {url}");
-    if !code.is_empty() { println!("reposuite: verification code {code} (optional visual check)"); }
-    open_browser(&url);
+    println!("reposuite: enter the required code {code} on the pairing page");
+    match expiry {
+        Some(seconds) => println!("reposuite: expires in {seconds} seconds"),
+        None => println!("reposuite: expiry unavailable from gateway"),
+    }
+    let start = Instant::now();
+    // Keep the existing ten-minute local timeout when the daemon omits expires_in.
+    let timeout = Duration::from_secs(expiry.unwrap_or(600));
+    if !PAIR_INTERRUPTED.load(Ordering::Relaxed) { open_browser(url); }
     println!("reposuite: approve in the browser to finish pairing (Ctrl-C to abort)...");
-    // bounded poll — the request expires server-side after 10 minutes;
-    // sleep BEFORE polling so RSC's per-request throttle never races us
-    for _ in 0..200 {
-        std::thread::sleep(Duration::from_secs(3));
+    loop {
+        let last_poll = Instant::now();
+        loop {
+            if PAIR_INTERRUPTED.load(Ordering::Relaxed) {
+                cloud_pair_cancel(p);
+                die("pairing interrupted");
+            }
+            if start.elapsed() >= timeout {
+                cloud_pair_cancel(p);
+                die("pairing timed out");
+            }
+            if last_poll.elapsed() >= Duration::from_secs(3) { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         if let Some(s) = cloud_pair_status(p) {
             match s.get("status").and_then(|v| v.as_str()).unwrap_or("unknown") {
-                "authorized" => { std::process::exit(wait_paired_online(p)); }
+                // The daemon reports authorized only after handing the invite to hello.
+                "approved" | "authorized" => {
+                    unsafe { libc::signal(libc::SIGINT, previous); }
+                    std::process::exit(wait_paired_online(p));
+                }
+                "cancelled" => die("pairing cancelled"),
                 "denied" => die("pairing denied"),
                 "expired" => die("pairing request expired — run 'reposuite pair' again"),
                 _ => {} // pending | throttled | unknown | claimed (daemon
@@ -576,8 +614,6 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
             }
         }
     }
-    cloud_pair_cancel(p);
-    die("pairing timed out — request cancelled");
 }
 
 fn cmd_pair_manual(p: &Paths) {
@@ -890,8 +926,24 @@ fn main() {
 }
 
 #[cfg(test)]
-mod pair_option_tests {
+mod pair_tests {
     use super::*;
+
+    #[test]
+    fn required_pair_instructions() {
+        let url = "https://test.invalid/pair?r=a%2Fb&x=1";
+        let begin = serde_json::json!({
+            "verification_url_complete": url, "user_code": "ABCD-EFGH", "expires_in": 120
+        });
+        assert_eq!(pair_instructions(&begin), Ok((url, "ABCD-EFGH", Some(120))));
+        for field in ["verification_url_complete", "user_code"] {
+            let mut incomplete = begin.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(pair_instructions(&incomplete).unwrap_err().contains(field));
+            incomplete[field] = "  ".into();
+            assert!(pair_instructions(&incomplete).unwrap_err().contains(field));
+        }
+    }
 
     #[test]
     fn suggestions_and_legacy_pair() {
