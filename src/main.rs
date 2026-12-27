@@ -5,8 +5,8 @@
 // a launcher that forwards to this binary.
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -167,7 +167,7 @@ fn http_tcp(port: u16, bearer: &str, path: &str) -> Option<(u16, String)> {
 fn cloud_status(p: &Paths) -> Option<serde_json::Value> {
     let (st, body) = http_unix(&p.socket, "GET", "/v1/cloud/status", None)?;
     if st != 200 { return None; }
-    serde_json::from_str(&body).ok()
+    serde_json::from_str::<serde_json::Value>(&body).ok().filter(|v| v.is_object())
 }
 fn cloud_pair(p: &Paths, invite: &str) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({ "invite": invite }).to_string();
@@ -229,21 +229,32 @@ WantedBy=default.target
 "#, p.env_file.display(), p.root.parent().unwrap().display(),
         p.socket.parent().unwrap().parent().unwrap().display(), bin.display());
     fs::write(p.units.join(OWNED_UNITS[0]), unit)?;
+    // Environment defaults apply only on first install. Keep local overrides verbatim.
+    let mut config = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p.env_file) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
-    fs::write(&p.env_file, format!("REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}\n"))?;
-    fs::set_permissions(&p.env_file, fs::Permissions::from_mode(0o600))
+    writeln!(config, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}")
 }
 
 struct Snapshot {
+    config: Option<Vec<u8>>,
     version: Option<String>,
     units: Vec<(&'static str, Option<Vec<u8>>)>,
     active: Vec<&'static str>,
     enabled: Vec<&'static str>,
 }
 fn snapshot(p: &Paths) -> Snapshot {
-    let mut snap = Snapshot { version: current_version(p), units: vec![], active: vec![], enabled: vec![] };
+    let config = match fs::read(&p.env_file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => die(&format!("cannot snapshot gateway.env: {e}")),
+    };
+    let mut snap = Snapshot { config, version: current_version(p), units: vec![], active: vec![], enabled: vec![] };
     for unit in OWNED_UNITS.into_iter().chain(OLD_UNITS) {
         let content = match fs::read(p.units.join(unit)) {
             Ok(bytes) => {
@@ -302,6 +313,14 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
     if managed && p.units.join(OWNED_UNITS[0]).exists() {
         all &= svc("disable", &["--now", OWNED_UNITS[0]]);
     }
+    match &s.config {
+        Some(bytes) if fs::read(&p.env_file).ok().as_ref() != Some(bytes) => {
+            all &= fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+                .open(&p.env_file).and_then(|mut f| f.write_all(bytes)).is_ok();
+        }
+        None if p.env_file.exists() => all &= fs::remove_file(&p.env_file).is_ok(),
+        _ => (),
+    }
     for (u, content) in &s.units {
         let path = p.units.join(u);
         match content {
@@ -327,31 +346,24 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
     } else if !s.active.is_empty() || !s.enabled.is_empty() { all = false; }
     all
 }
-fn health(p: &Paths) -> bool {
-    p.socket.exists() && relay_probe(p).is_some()
-}
-/// Readiness poll: freshly started daemons need time to bind the socket and
-/// mint relay credentials on first run — never fail a rollout on the first
-/// probe. Bounded (~30s) and reports the leg that timed out for diagnosis.
+// Require a responding local API even before pairing or cloud connectivity.
 fn health_wait(p: &Paths) -> bool {
     if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
-    let mut last = "unknown";
-    for _ in 0..60 {
-        if health(p) { return true; }
-        last = if !p.socket.exists() { "gateway socket" }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let last = loop {
+        let missing = if cloud_status(p).is_none() { "gateway /v1/cloud/status probe" }
             else if !p.relay.join("config/api.token").exists() { "relay api.token" }
             else if !p.relay.join("config/relay.json").exists() { "relay listenPort" }
-            else { "relay /v1/daemon probe" };
+            else if relay_probe(p).is_none() { "relay /v1/daemon probe" }
+            else { return true; };
+        if std::time::Instant::now() >= deadline { break missing; }
         std::thread::sleep(Duration::from_millis(500));
-    }
+    };
     eprintln!("reposuite: health check timed out waiting for {last}");
     false
 }
 fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
-    let managed = systemd_ok();
-    if !managed && OLD_UNITS.iter().any(|u| p.units.join(u).exists()) {
-        die("systemd --user required to retire old services");
-    }
+    if !systemd_ok() { die("systemd --user unavailable — staged only, activation skipped"); }
     let snap = snapshot(p);
     let fail = |msg: &str| -> ! {
         eprintln!("reposuite: {msg} — restoring previous runtime");
@@ -373,7 +385,6 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
     }
     if activate(p, version).is_err() { fail("activation error"); }
     if write_unit(p, bin).is_err() { fail("cannot write service configuration"); }
-    if !managed { ok("systemd --user unavailable — staged only"); return; }
     if !cmd_ok("systemctl", &["--user", "daemon-reload"]) { fail("daemon-reload failed"); }
     // Orphans from a previous partial install hold the socket/port and would
     // defeat the new units' bind — reap them before restart. Scoped strictly
@@ -445,18 +456,15 @@ fn read_invite() -> String {
     invite
 }
 
-fn cmd_setup(p: &Paths) {
+fn cmd_setup(p: &Paths, quiet: bool) {
     let b = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
+    if is_active("reposuited") || (p.units.join(OLD_UNITS[1]).exists() && is_active("reposuite-relay")) {
+        let sessions = running_sessions(p);
+        if sessions > 0 { die(&format!("{sessions} agent session(s) running — deferring setup")); }
+        if sessions < 0 { die("Relay state unknown — deferring setup (fail closed)"); }
+    }
     mkdir700(&p.root);
     migrate_legacy(p);
-    let switching = current_version(p).map(|v| v != VERSION).unwrap_or(false);
-    if (p.units.join(OLD_UNITS[1]).exists() && is_active("reposuite-relay")) || (switching && is_active("reposuited")) {
-        let s = running_sessions(p);
-        if s != 0 {
-            if s > 0 { die(&format!("{s} agent session(s) running — setup staged; run 'reposuite update apply' later")); }
-            die("Relay state unknown — staging only (fail closed)");
-        }
-    }
     let vdir = p.versions.join(VERSION).join("bin");
     mkdir700(&vdir);
     for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
@@ -466,7 +474,17 @@ fn cmd_setup(p: &Paths) {
     mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
     if let Some(parent) = p.socket.parent() { mkdir700(parent); }
     apply_runtime(p, VERSION, &vdir);
-    ok(&format!("setup complete (v{VERSION}) — run 'reposuite doctor', then 'reposuite pair'"));
+    if quiet { return; }
+    ok(&format!("setup complete (v{VERSION})"));
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() && std::io::stdout().is_terminal() && !paired(p) {
+        print!("Do you want to pair your Gateway now? [Y/n] ");
+        let mut answer = String::new();
+        if std::io::stdout().flush().is_ok() && matches!(stdin.read_line(&mut answer), Ok(n) if n > 0)
+            && matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
+            cmd_pair(p, &PairOptions::default());
+        }
+    }
 }
 
 fn paired(p: &Paths) -> bool {
@@ -642,7 +660,6 @@ fn cmd_doctor(p: &Paths) -> i32 {
     println!(" services:");
     chk("reposuited active", is_active("reposuited"));
     chk("relay API reachable", relay_probe(p).is_some());
-    chk("gateway socket live", p.socket.exists());
     let tok = p.relay.join("config/api.token");
     chk("relay api.token 0600", tok.exists() && fs::metadata(&tok).map(|m| m.permissions().mode() & 0o777 == 0o600).unwrap_or(false));
     println!(" cloud:");
@@ -910,7 +927,8 @@ fn main() {
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match sub.as_slice() {
         ["supervise"] => supervisor::run(&p).unwrap_or_else(|e| die(&e.to_string())),
-        ["setup"] => cmd_setup(&p),
+        ["setup"] => cmd_setup(&p, false),
+        ["setup", "--quiet" | "-q"] => cmd_setup(&p, true),
         ["pair", "--invite"] => cmd_pair_manual(&p),
         ["pair", rest @ ..] => {
             let opts = parse_pair_options(rest).unwrap_or_else(|e| die(&e));
@@ -929,7 +947,7 @@ fn main() {
         ["migrate"] => { mkdir700(&p.root); migrate_legacy(&p); }
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
-        _ => println!("reposuite <command>\n\n  setup            install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
     }
 }
 

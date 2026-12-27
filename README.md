@@ -37,9 +37,9 @@ reposuite status
 If `paired: yes` appears, keep the current binding. If you want to pair
 later, stop here and run `reposuite pair` when the owner is ready.
 
-On versions that offer pairing during setup, choose **Y** to start now or
-**N** to defer. If pairing has already started, skip the separate command.
-If setup finishes without a prompt, start pairing explicitly:
+After successful interactive setup, an unpaired Gateway offers browser pairing.
+Press **Enter** or **Y** to start now, or **N** to defer. Redirected input or
+output and `reposuite setup --quiet` skip the prompt. To pair later, run
 
 ```bash
 reposuite pair
@@ -99,6 +99,13 @@ reposuite rollback                # re-activate the previous runtime version
 The CLI manages one `systemd --user` unit, `reposuited.service`. Its staged
 `reposuite supervise` process starts Gateway and Relay and retries each independently.
 On upgrade, `reposuite setup` disables, stops and removes the old individual units.
+
+Setup preserves existing `gateway.env` settings. Shell defaults apply only when
+creating that file. Even on the same version, setup restarts an active service
+only after Relay reports zero sessions. Active or unknown session counts block
+setup. Without user systemd, setup exits nonzero after staging binaries. Run
+setup again with a working user session to activate and verify both local APIs.
+
 Enable user lingering for boot persistence
 (`loginctl enable-linger $USER`). State lives under
 `~/.local/share/reposuite*` and `~/.reposuite` — preserved across

@@ -51,6 +51,9 @@ STATE="\$HOME/.fake-services"
 case "\$1" in --user) shift;; esac
 verb="\$1"; shift
 echo "$verb $*" >> "$HOME/.calls"
+if [ "$verb" = restart ] && [ -f "$HOME/.damage-once" ]; then
+  mv "$HOME/.damage-once" "$XDG_DATA_HOME/reposuite/gateway.env"
+fi
 if [ "\$FAKE_SYSTEMCTL_FAIL" = "\$verb" ]; then exit 1; fi
 case "\$verb" in
   daemon-reload|list-units|enable) exit 0;;
@@ -94,7 +97,7 @@ function run(t, env, args) {
 
 // health server runs in a CHILD process: spawnSync in this process blocks
 // the event loop, so an in-process server could never answer the CLI.
-function startHealthServer() {
+function startHealthServer(socket) {
   const { spawn } = require('child_process');
   // STRICT fixture, mirroring Relay's Host validation (ADR-006): Host must be
   // exactly 127.0.0.1:<port> — bare "127.0.0.1" gets HTTP 421, so a portless
@@ -110,8 +113,17 @@ function startHealthServer() {
       : token==='Bearer active' ? {apiVersion:2,activeSessions:1,sessionCount:1}
       : {apiVersion:2,activeSessions:0,sessionCount:0};
     r.end(JSON.stringify({daemon}));});
-    s.listen(0,'127.0.0.1',()=>console.log(s.address().port));`;
-  const child = spawn('node', ['-e', src], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let probes = 0;
+    http.createServer((q,r)=>{
+      if(q.method==='POST' && q.url==='/v1/cloud/pair-begin'){
+        r.writeHead(403);return r.end(JSON.stringify({error:{message:'fixture pair reached'}}));
+      }
+      if(q.method!=='GET'||q.url!=='/v1/cloud/status'){r.writeHead(404);return r.end();}
+      require('fs').appendFileSync(process.argv[1]+'.calls','G');
+      r.writeHead(++probes===1 ? 503 : 200);
+      r.end(JSON.stringify({paired:false,online:false}));
+    }).listen(process.argv[1],()=>s.listen(0,'127.0.0.1',()=>console.log(s.address().port)));`;
+  const child = spawn('node', ['-e', src, socket], { stdio: ['ignore', 'pipe', 'inherit'] });
   return new Promise(resolve => {
     child.stdout.once('data', d => resolve({ port: parseInt(String(d).trim(), 10), child }));
   });
@@ -124,7 +136,9 @@ function seedRelayHealth(paths, port, token = 'testtoken') {
 }
 
 async function main() {
-  const { port, child } = await startHealthServer();
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'rsgw-'));
+  const socket = path.join(fixture, 'gateway.sock');
+  const { port, child } = await startHealthServer(socket);
 
   // ---------- case 1: update apply with injected service failure ----------
   {
@@ -161,9 +175,10 @@ async function main() {
     pkgBin(t);
     seedRelayHealth(paths, port);
     fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
-    fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
+    fs.symlinkSync(socket, path.join(paths.run, 'reposuite', 'gateway.sock'));
     const r = run(t, env, ['update-apply']);
     chk('successful update-apply exits zero', r.status === 0);
+    chk('Gateway 503 retried before activation succeeded', fs.readFileSync(socket + '.calls', 'utf8') === 'GG');
     chk('new version activated', path.basename(fs.readlinkSync(paths.current)) !== '0.0.1');
     fs.rmSync(t, { recursive: true, force: true });
   }
@@ -223,6 +238,7 @@ esac
     chk('first-install health failure exits nonzero', r.status !== 0);
     chk('first-install failure does NOT report RECOVERY FAILED', !/RECOVERY FAILED/.test(r.stderr + r.stdout));
     chk('first-install failure reports removal', /removed failed install|previous/.test(r.stderr + r.stdout));
+    chk('new config removed on rollback', !fs.existsSync(path.join(paths.data, 'reposuite', 'gateway.env')));
     chk('no activation left behind', !fs.existsSync(paths.current));
     chk('unit files removed', !fs.existsSync(path.join(paths.units, 'reposuited.service')));
     fs.rmSync(t, { recursive: true, force: true });
@@ -235,8 +251,13 @@ esac
     pkgBin(t);
     seedRelayHealth(paths, port);
     fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
-    fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
+    fs.symlinkSync(socket, path.join(paths.run, 'reposuite', 'gateway.sock'));
+    const config = path.join(paths.data, 'reposuite', 'gateway.env');
+    const original = 'REPOSUITE_CLOUD_WSS=wss://test.invalid/gateway\nCUSTOM=value\n';
+    fs.writeFileSync(config, original, {mode: 0o600});
     const r = run(t, env, ['setup']);
+    chk('existing TEST config preserved', fs.readFileSync(config, 'utf8') === original);
+    chk('no pairing prompt without TTY', !r.stdout.includes('[Y/n]'));
     chk('delayed-readiness setup exits zero', r.status === 0);
     chk('only supervisor unit installed', fs.readdirSync(paths.units).join() === 'reposuited.service');
     const calls = fs.readFileSync(path.join(env.HOME, ".calls"), "utf8").split("\n");
@@ -245,6 +266,32 @@ esac
     chk("only reposuited restarted", calls.filter(c => c.startsWith("restart ")).join() === "restart reposuited");
     chk('staged CLI supervises', fs.existsSync(path.join(paths.current, 'bin', 'reposuite')) && fs.readFileSync(path.join(paths.units, 'reposuited.service'), 'utf8').includes('/bin/reposuite" supervise'));
     chk('activation recorded', fs.existsSync(paths.current));
+    for (const mode of ['active', 'malformed']) {
+      seedRelayHealth(paths, port, mode);
+      const result = run(t, env, ['setup']);
+      const log = fs.readFileSync(path.join(env.HOME, '.calls'), 'utf8');
+      chk(mode + ' same-version setup refused before restart', result.status === 1 &&
+        /deferring setup/.test(result.stderr) && log.match(/^restart /gm).length === 1);
+    }
+    seedRelayHealth(paths, port);
+    const tty = (input, flags = '') => spawnSync('script', ['-qec', '"$CLI" setup ' + flags, '/dev/null'],
+      {env: {...env, CLI}, input, encoding:'utf8', timeout:10000});
+    const prompt = 'Do you want to pair your Gateway now? [Y/n]';
+    const no = tty('n\n');
+    chk('TTY decline skips pairing', no.status === 0 && no.stdout.includes(prompt));
+    const quiet = tty('y\n', '--quiet');
+    chk('quiet TTY skips pairing', quiet.status === 0 && !quiet.stdout.includes(prompt));
+    for (const input of ['Y\n', '\n']) {
+      const yes = tty(input);
+      chk('TTY ' + (input.trim() || 'default') + ' enters pair flow', yes.status === 1 &&
+        yes.stdout.includes(prompt) && yes.stdout.includes('fixture pair reached'));
+    }
+    fs.writeFileSync(path.join(env.HOME, '.damage-once'), 'damaged', {mode: 0o600});
+    const failed = run(t, {...env, REPOSUITE_FAULT_INJECT:'start'}, ['setup']);
+    chk('failed setup restores damaged config from snapshot', failed.status === 1 && fs.readFileSync(config, 'utf8') === original);
+    const offline = run(t, {...env, FAKE_SYSTEMCTL_FAIL:'list-units'}, ['setup']);
+    chk('offline staging never claims completion', offline.status === 1 &&
+      /staged only/.test(offline.stderr) && !/setup complete|Y\/n/.test(offline.stdout));
     fs.rmSync(t, { recursive: true, force: true });
   }
 
@@ -262,7 +309,7 @@ esac
     const orphan = spawn(sleeper, ['600'], { detached: true }).pid;
     seedRelayHealth(paths, port);
     fs.mkdirSync(path.join(paths.run, 'reposuite'), { recursive: true });
-    fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
+    fs.symlinkSync(socket, path.join(paths.run, 'reposuite', 'gateway.sock'));
     const r = run(t, env, ['setup']);
     // dead child stays a zombie of this test process, so kill(pid,0) lies —
     // /proc/<pid>/exe is the reliable liveness check.
@@ -305,6 +352,7 @@ esac
   }
 
   child.kill();
+  fs.rmSync(fixture, { recursive: true, force: true });
   console.log(fail ? 'lifecycle: FAILED' : 'lifecycle: OK');
   process.exit(fail);
 }
