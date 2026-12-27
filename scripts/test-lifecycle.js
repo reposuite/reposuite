@@ -50,6 +50,7 @@ function setupEnv(t, version) {
 STATE="\$HOME/.fake-services"
 case "\$1" in --user) shift;; esac
 verb="\$1"; shift
+echo "$verb $*" >> "$HOME/.calls"
 if [ "\$FAKE_SYSTEMCTL_FAIL" = "\$verb" ]; then exit 1; fi
 case "\$verb" in
   daemon-reload|list-units|enable) exit 0;;
@@ -173,14 +174,15 @@ async function main() {
     const { env, paths } = setupEnv(t, '0.0.1');
     pkgBin(t);
     seedRelayHealth(paths, port);
-    // shim: every non-is-active verb fails → the apply fails AND the
+    // shim: previous services active, every restart fails → the apply fails AND the
     // restore restart fails; CLI must report RECOVERY FAILED, not success.
     fs.writeFileSync(path.join(env.PATH.split(':')[0], 'systemctl'), `#!/bin/sh
 case "$1" in --user) shift;; esac
 verb="$1"; shift
 case "$verb" in
   daemon-reload|list-units|enable) exit 0;;
-  is-active) echo inactive; exit 0;;
+  is-active) echo active; exit 0;;
+  disable|is-enabled) exit 0;;
   *) exit 1;;
 esac
 `, { mode: 0o755 });
@@ -222,7 +224,7 @@ esac
     chk('first-install failure does NOT report RECOVERY FAILED', !/RECOVERY FAILED/.test(r.stderr + r.stdout));
     chk('first-install failure reports removal', /removed failed install|previous/.test(r.stderr + r.stdout));
     chk('no activation left behind', !fs.existsSync(paths.current));
-    chk('unit files removed', !fs.existsSync(path.join(paths.units, 'reposuite-gateway.service')));
+    chk('unit files removed', !fs.existsSync(path.join(paths.units, 'reposuited.service')));
     fs.rmSync(t, { recursive: true, force: true });
   }
 
@@ -236,6 +238,12 @@ esac
     fs.writeFileSync(path.join(paths.run, 'reposuite', 'gateway.sock'), '');
     const r = run(t, env, ['setup']);
     chk('delayed-readiness setup exits zero', r.status === 0);
+    chk('only supervisor unit installed', fs.readdirSync(paths.units).join() === 'reposuited.service');
+    const calls = fs.readFileSync(path.join(env.HOME, ".calls"), "utf8").split("\n");
+    for (const old of ["reposuite-gateway", "reposuite-relay"])
+      chk("retired " + old, calls.includes("disable --now " + old + ".service"));
+    chk("only reposuited restarted", calls.filter(c => c.startsWith("restart ")).join() === "restart reposuited");
+    chk('staged CLI supervises', fs.existsSync(path.join(paths.current, 'bin', 'reposuite')) && fs.readFileSync(path.join(paths.units, 'reposuited.service'), 'utf8').includes('/bin/reposuite" supervise'));
     chk('activation recorded', fs.existsSync(paths.current));
     fs.rmSync(t, { recursive: true, force: true });
   }

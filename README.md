@@ -4,7 +4,7 @@
 
 RepoSuite is a cloud-managed AI development platform connecting your
 computers, projects, and AI agents into one workspace. The `reposuite`
-CLI installs the local Gateway and Relay as per-user services. The Gateway
+CLI installs the local Gateway and Relay under one per-user supervisor. The Gateway
 connects to RepoSuite Control over outbound WSS. No inbound ports are needed.
 
 ## Install and pair a Gateway
@@ -96,8 +96,10 @@ reposuite rollback                # re-activate the previous runtime version
 
 ## Services
 
-The current CLI manages two `systemd --user` units, `reposuite-gateway.service`
-and `reposuite-relay.service`. Enable user lingering for boot persistence
+The CLI manages one `systemd --user` unit, `reposuited.service`. Its staged
+`reposuite supervise` process starts Gateway and Relay and retries each independently.
+On upgrade, `reposuite setup` disables, stops and removes the old individual units.
+Enable user lingering for boot persistence
 (`loginctl enable-linger $USER`). State lives under
 `~/.local/share/reposuite*` and `~/.reposuite` — preserved across
 upgrades and `uninstall` unless `purge-state` is run explicitly.

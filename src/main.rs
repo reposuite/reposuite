@@ -1,9 +1,8 @@
 // reposuite — canonical RepoSuite CLI (Rust). Manages the per-user runtime:
-// versioned binary dirs, two systemd user services (gateway + relay, where
+// versioned binary dirs, one systemd user service (gateway + relay, where
 // gateway embeds the cloud transport), protected pairing over the owner-only
 // Unix socket, transactional activation/rollback. The Node npm entry is only
 // a launcher that forwards to this binary.
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -15,7 +14,9 @@ use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
-const OWNED_UNITS: [&str; 2] = ["reposuite-gateway.service", "reposuite-relay.service"];
+mod supervisor;
+const OWNED_UNITS: [&str; 1] = ["reposuited.service"];
+const OLD_UNITS: [&str; 2] = ["reposuite-gateway.service", "reposuite-relay.service"];
 
 fn home() -> PathBuf { PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into())) }
 fn xdg(var: &str, def: &str) -> PathBuf {
@@ -200,28 +201,63 @@ fn running_sessions(p: &Paths) -> i64 {
     }
 }
 
-fn write_units(p: &Paths, bin: &Path) {
-    let _ = fs::create_dir_all(&p.units);
-    let b = bin.display();
-    let gw = format!("[Unit]\nDescription=RepoSuite Gateway (user)\nAfter=default.target\n\n[Service]\nUMask=0077\nEnvironmentFile={}\nEnvironment=REPOSUITE_RSR_HOME={}\nEnvironment=REPOSUITE_GATEWAY_STATE={}\nExecStart={b}/reposuite-gateway serve --data-dir {} --socket {}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.env_file.display(), p.relay.display(), p.gateway.display(),
-        p.gateway.join("store").display(), p.socket.display());
-    let rl = format!("[Unit]\nDescription=RepoSuite Relay (user)\nAfter=reposuite-gateway.service\n\n[Service]\nUMask=0077\nEnvironment=REPOSUITE_HOME={}\nExecStart={b}/reposuite-relay serve\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",
-        p.root.display());
-    let _ = fs::write(p.units.join("reposuite-gateway.service"), gw);
-    let _ = fs::write(p.units.join("reposuite-relay.service"), rl);
+// Rename into place so repeating setup can replace a running executable.
+fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
+    let tmp = bin.join(format!(".{name}.{}", std::process::id()));
+    fs::copy(src, &tmp)?;
+    fs::rename(tmp, bin.join(name))
+}
+
+fn write_unit(p: &Paths, bin: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(&p.units)?;
+    let unit = format!(r#"[Unit]
+Description=RepoSuite Gateway and Relay (user)
+
+[Service]
+UMask=0077
+EnvironmentFile={}
+Environment="XDG_DATA_HOME={}"
+Environment="XDG_RUNTIME_DIR={}"
+ExecStart="{}/reposuite" supervise
+KillMode=mixed
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+"#, p.env_file.display(), p.root.parent().unwrap().display(),
+        p.socket.parent().unwrap().parent().unwrap().display(), bin.display());
+    fs::write(p.units.join(OWNED_UNITS[0]), unit)?;
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
-    let _ = fs::write(&p.env_file, format!("REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}\n"));
-    let _ = fs::set_permissions(&p.env_file, fs::Permissions::from_mode(0o600));
+    fs::write(&p.env_file, format!("REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}\n"))?;
+    fs::set_permissions(&p.env_file, fs::Permissions::from_mode(0o600))
 }
 
-struct Snapshot { version: Option<String>, units: BTreeMap<String, Option<Vec<u8>>> }
+struct Snapshot {
+    version: Option<String>,
+    units: Vec<(&'static str, Option<Vec<u8>>)>,
+    active: Vec<&'static str>,
+    enabled: Vec<&'static str>,
+}
 fn snapshot(p: &Paths) -> Snapshot {
-    let mut units = BTreeMap::new();
-    for u in OWNED_UNITS { units.insert(u.to_string(), fs::read(p.units.join(u)).ok()); }
-    Snapshot { version: current_version(p), units }
+    let mut snap = Snapshot { version: current_version(p), units: vec![], active: vec![], enabled: vec![] };
+    for unit in OWNED_UNITS.into_iter().chain(OLD_UNITS) {
+        let content = match fs::read(p.units.join(unit)) {
+            Ok(bytes) => {
+                let name = unit.trim_end_matches(".service");
+                if is_active(name) { snap.active.push(name); }
+                if svc("is-enabled", &[name]) { snap.enabled.push(name); }
+                Some(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => die(&format!("cannot snapshot {unit}: {e}")),
+        };
+        snap.units.push((unit, content));
+    }
+    snap
 }
 // owned_pids returns PIDs of live processes whose executable lives inside
 // this installation's versioned tree. Strictly scoped: the /proc exe target
@@ -245,7 +281,7 @@ fn owned_pids(p: &Paths) -> Vec<u32> {
             // owning unit is NOT active are orphans. `is_active` on a
             // deleted/unloaded unit is false, which is exactly the partial-
             // install case we must reap — a live managed unit stays untouched.
-            if systemd_ok() && is_active(&base) { continue; }
+            if systemd_ok() && is_active("reposuited") { continue; }
             out.push(pid);
         }
     }
@@ -262,54 +298,43 @@ fn kill_pids(pids: &[u32]) {
 
 fn restore(p: &Paths, s: &Snapshot) -> bool {
     let mut all = true;
-    match &s.version {
-        Some(v) => {
-            for (u, content) in &s.units {
-                let path = p.units.join(u);
-                let r = match content { Some(c) => fs::write(&path, c), None => { let _ = fs::remove_file(&path); Ok(()) } };
-                if r.is_err() { all = false; }
-            }
-            if activate(p, v).is_err() { all = false; }
-            if systemd_ok() {
-                let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
-                if !svc("restart", &OWNED_UNITS.map(|u| u.trim_end_matches(".service"))) { all = false; }
-                // recovery is only proven when both restored units are actually up
-                for u in OWNED_UNITS { if !is_active(u.trim_end_matches(".service")) { all = false; } }
-            }
-        }
-        None => {
-            // First-install rollback: there is NO previous runtime, so the
-            // correct end state is "not installed" — not restarting removed
-            // units. Stop/disable the just-installed units while their unit
-            // files still exist (a post-removal daemon-reload would orphan
-            // them), then remove files + activation and reap any orphans.
-            if systemd_ok() {
-                let names = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
-                let _ = svc("stop", &names);
-                let _ = svc("disable", &names);
-            }
-            for (u, content) in &s.units {
-                let path = p.units.join(u);
-                let r = match content { Some(c) => fs::write(&path, c), None => { let _ = fs::remove_file(&path); Ok(()) } };
-                if r.is_err() { all = false; }
-            }
-            let _ = fs::remove_file(&p.current);
-            if systemd_ok() { let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status(); }
-            let pids = owned_pids(p);
-            if !pids.is_empty() { kill_pids(&pids); }
-            if !owned_pids(p).is_empty() { all = false; }
+    let managed = systemd_ok();
+    if managed && p.units.join(OWNED_UNITS[0]).exists() {
+        all &= svc("disable", &["--now", OWNED_UNITS[0]]);
+    }
+    for (u, content) in &s.units {
+        let path = p.units.join(u);
+        match content {
+            Some(c) => all &= fs::write(path, c).is_ok(),
+            None if path.exists() => all &= fs::remove_file(path).is_ok(),
+            None => (),
         }
     }
+    if let Some(v) = &s.version {
+        all &= activate(p, v).is_ok();
+    } else {
+        let _ = fs::remove_file(&p.current);
+        kill_pids(&owned_pids(p));
+        all &= owned_pids(p).is_empty();
+    }
+    if managed {
+        all &= cmd_ok("systemctl", &["--user", "daemon-reload"]);
+        if !s.enabled.is_empty() { all &= svc("enable", &s.enabled); }
+        if !s.active.is_empty() {
+            all &= svc("restart", &s.active);
+            all &= s.active.iter().all(|u| is_active(u));
+        }
+    } else if !s.active.is_empty() || !s.enabled.is_empty() { all = false; }
     all
 }
 fn health(p: &Paths) -> bool {
-    if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
     p.socket.exists() && relay_probe(p).is_some()
 }
 /// Readiness poll: freshly started daemons need time to bind the socket and
 /// mint relay credentials on first run — never fail a rollout on the first
 /// probe. Bounded (~30s) and reports the leg that timed out for diagnosis.
 fn health_wait(p: &Paths) -> bool {
+    if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
     let mut last = "unknown";
     for _ in 0..60 {
         if health(p) { return true; }
@@ -323,6 +348,10 @@ fn health_wait(p: &Paths) -> bool {
     false
 }
 fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
+    let managed = systemd_ok();
+    if !managed && OLD_UNITS.iter().any(|u| p.units.join(u).exists()) {
+        die("systemd --user required to retire old services");
+    }
     let snap = snapshot(p);
     let fail = |msg: &str| -> ! {
         eprintln!("reposuite: {msg} — restoring previous runtime");
@@ -332,9 +361,19 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
         ok(&format!("previous runtime restored{}", snap.version.as_ref().map(|v| format!(" ({v})")).unwrap_or_default()));
         std::process::exit(1)
     };
+    if !bin.join("reposuite").exists() {
+        // Rollback targets from before the transition contain only the two daemons.
+        stage(&env::current_exe().unwrap(), bin, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
+    }
+    for old in OLD_UNITS {
+        let path = p.units.join(old);
+        if !path.exists() { continue; }
+        if !svc("disable", &["--now", old]) { fail("cannot retire old user service"); }
+        if fs::remove_file(path).is_err() { fail("cannot remove old unit"); }
+    }
     if activate(p, version).is_err() { fail("activation error"); }
-    write_units(p, bin);
-    if !systemd_ok() { ok("systemd --user unavailable — staged only"); return; }
+    if write_unit(p, bin).is_err() { fail("cannot write service configuration"); }
+    if !managed { ok("systemd --user unavailable — staged only"); return; }
     if !cmd_ok("systemctl", &["--user", "daemon-reload"]) { fail("daemon-reload failed"); }
     // Orphans from a previous partial install hold the socket/port and would
     // defeat the new units' bind — reap them before restart. Scoped strictly
@@ -347,9 +386,9 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path) {
     }
     // enable only installs symlinks — it does NOT start units. Restart them
     // (start if not running) so the NEW binaries actually execute, then
-    // verify both are active before health polling.
+    // verify the supervisor is active before health polling.
     let units = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
-    let _ = svc("enable", &units);
+    if !svc("enable", &units) { fail("service enable failed"); }
     if !svc("restart", &units) { fail("service start failed"); }
     for u in units { if !is_active(u) { fail("service did not become active"); } }
     if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("start") { fail("injected service failure"); }
@@ -411,7 +450,7 @@ fn cmd_setup(p: &Paths) {
     mkdir700(&p.root);
     migrate_legacy(p);
     let switching = current_version(p).map(|v| v != VERSION).unwrap_or(false);
-    if switching && is_active("reposuite-relay") {
+    if (p.units.join(OLD_UNITS[1]).exists() && is_active("reposuite-relay")) || (switching && is_active("reposuited")) {
         let s = running_sessions(p);
         if s != 0 {
             if s > 0 { die(&format!("{s} agent session(s) running — setup staged; run 'reposuite update apply' later")); }
@@ -420,7 +459,8 @@ fn cmd_setup(p: &Paths) {
     }
     let vdir = p.versions.join(VERSION).join("bin");
     mkdir700(&vdir);
-    for f in OWNED_BINS { fs::copy(b.join(f), vdir.join(f)).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
+    for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
+    stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
     mkdir700(&p.gateway); mkdir700(&p.relay);
     mkdir700(&p.gateway.join("store"));   // SQLite store root (strict whitelist)
     mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
@@ -600,8 +640,8 @@ fn cmd_doctor(p: &Paths) -> i32 {
     chk("provider cli (any)", have("codex") || have("devin") || have("opencode"));
     chk("systemd --user", systemd_ok());
     println!(" services:");
-    chk("gateway service active", !systemd_ok() || is_active("reposuite-gateway"));
-    chk("relay service active", !systemd_ok() || is_active("reposuite-relay"));
+    chk("reposuited active", is_active("reposuited"));
+    chk("relay API reachable", relay_probe(p).is_some());
     chk("gateway socket live", p.socket.exists());
     let tok = p.relay.join("config/api.token");
     chk("relay api.token 0600", tok.exists() && fs::metadata(&tok).map(|m| m.permissions().mode() & 0o777 == 0o600).unwrap_or(false));
@@ -625,6 +665,8 @@ fn cmd_status(p: &Paths) {
         println!("{:<24} {}", n, if is_active(n) { "active" } else { "inactive" });
     }
     let cs = cloud_status(p);
+    println!("gateway API:            {}", if cs.is_some() { "reachable" } else { "unreachable" });
+    println!("relay API:              {}", if relay_probe(p).is_some() { "reachable" } else { "unreachable" });
     let paired = cs.as_ref().and_then(|c| c.get("paired")).and_then(|v| v.as_bool()).unwrap_or(false);
     let online = cs.as_ref().and_then(|c| c.get("online")).and_then(|v| v.as_bool()).unwrap_or(false);
     let key = cs.as_ref().and_then(|c| c.get("gateway_key")).and_then(|v| v.as_str());
@@ -670,7 +712,8 @@ fn cmd_update_apply(p: &Paths) {
     let vdir = version_dir.join("bin");
     fs::DirBuilder::new().mode(0o700).create(&vdir)
         .unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
-    for f in OWNED_BINS { fs::copy(b.join(f), vdir.join(f)).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
+    for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
+    stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
     apply_runtime(p, VERSION, &vdir);
     ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
 }
@@ -715,7 +758,7 @@ fn cmd_uninstall(p: &Paths) {
     for u in OWNED_UNITS { let _ = fs::remove_file(p.units.join(u)); }
     if systemd_ok() { let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status(); }
     let _ = fs::remove_file(&p.current);
-    ok(&format!("units + activation removed; state preserved under {}", p.root.display()));
+    ok(&format!("unit + activation removed; state preserved under {}", p.root.display()));
     println!("  full state removal: reposuite purge-state");
 }
 
@@ -866,6 +909,7 @@ fn main() {
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match sub.as_slice() {
+        ["supervise"] => supervisor::run(&p).unwrap_or_else(|e| die(&e.to_string())),
         ["setup"] => cmd_setup(&p),
         ["pair", "--invite"] => cmd_pair_manual(&p),
         ["pair", rest @ ..] => {
@@ -885,7 +929,7 @@ fn main() {
         ["migrate"] => { mkdir700(&p.root); migrate_legacy(&p); }
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
-        _ => println!("reposuite <command>\n\n  setup            install+enable user services (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove units+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+        _ => println!("reposuite <command>\n\n  setup            install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
     }
 }
 

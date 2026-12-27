@@ -66,7 +66,7 @@ getconf GNU_LIBC_VERSION | awk '{ split($2,v,"."); if (v[1] < 2 || (v[1] == 2 &&
 printf 'node: '; node --version
 node -e 'if (Number(process.versions.node.split(".")[0]) < 18) process.exit(1)'
 printf 'npm: '; npm --version
-systemctl --user is-active reposuite-gateway.service reposuite-relay.service
+systemctl --user list-units "reposuite*.service"  # pre-migration inventory
 reposuite status
 RELAY_STATUS="$(REPOSUITE_HOME="$DATA_ROOT" "$DATA_ROOT/current/bin/reposuite-relay" status --json)"
 printf '%s\n' "$RELAY_STATUS"
@@ -126,7 +126,7 @@ case "$LIBS" in *"not found"*|*"undefined symbol"*) exit 1 ;; esac
 Stop if `ldd` reports any `not found`, if a pin/version differs, or if Relay
 has active/unknown sessions. Confirm the beta.4 version directory is still
 absent immediately before the next command. `update apply` may restart only
-the two RepoSuite user services, and fails closed on active or unknown Relay
+the RepoSuite user service, and fails closed on active or unknown Relay
 sessions. It preserves the old version for rollback.
 
 ```bash
@@ -136,7 +136,7 @@ test ! -e "$DATA_ROOT/versions/0.3.0-beta.4"
 "$PREFIX/bin/reposuite" doctor
 ```
 
-Expected: beta.4 active, both services healthy, previous beta.2 directory
+Expected: beta.4 active, both daemons healthy, previous beta.2 directory
 preserved. Pairing may be the only expected `doctor` failure on an unpaired
 WORK host. If activation or health checks fail, stop and report the sanitized
 error and current status; do not remove directories or repeatedly retry. The
@@ -161,7 +161,7 @@ set -eu
 DATA_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/reposuite"
 export REPOSUITE_HOME="$DATA_ROOT"
 R="$DATA_ROOT/current/bin/reposuite-relay"
-systemctl --user is-active reposuite-relay.service
+systemctl --user is-active reposuited.service
 "$R" status --json
 command -v devin
 KEY="wrk-swe2-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
