@@ -97,7 +97,7 @@ def plat_pkg():
     }
 
 
-def pins_text(built, go_gateway="go1.27.3", go_relay="go1.27.1", rust="rustc 1.93.1 (01f6ddf75 2026-02-11)"):
+def pins_text(built, go_gateway="go1.27.4", go_relay="go1.27.1", rust="rustc 1.93.1 (01f6ddf75 2026-02-11)"):
     return (
         f"control=\ngateway={GW}\nrelay={RY}\n"
         f"distribution={DIST}\ngo_gateway={go_gateway}\ngo_relay={go_relay}\nrust={rust}\nbuilt={built}\n"
@@ -292,9 +292,9 @@ def main():
                            entry_over={"package/bin/reposuite.js": (b"// tampered\n", 0o644)}))
     chk_reject("verify: mutated launcher rejected", r, "launcher")
 
-    r = run_verify(sandbox(tmp / "badgo", pins_kw={"go_gateway": "go1.24.3"}))
-    chk_reject("verify: wrong go pin rejected", r, "go1.27.3")
-    r = run_verify(sandbox(tmp / "badrelaygo", pins_kw={"go_relay": "go1.27.3"}))
+    r = run_verify(sandbox(tmp / "badgo", pins_kw={"go_gateway": "go1.27.3"}))
+    chk_reject("verify: wrong go pin rejected", r, "go1.27.4")
+    r = run_verify(sandbox(tmp / "badrelaygo", pins_kw={"go_relay": "go1.27.4"}))
     chk_reject("verify: wrong relay go pin rejected", r, "go1.27.1")
 
     r = run_verify(good, env_extra={"RELAY_SHA": "not-hex"})
