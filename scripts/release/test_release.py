@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 import tarfile
 import tempfile
 from pathlib import Path
@@ -186,7 +187,7 @@ def npm_shim(root):
 echo "npm $*" >> "$NPM_SHIM_LOG"
 if [ "$1" = view ]; then
   case " $* " in
-    *" dist-tags.latest "*) echo '"0.1.0"'; exit 0;;
+    *" dist-tags.latest "*) printf '"%s"' "${NPM_SHIM_LATEST:-0.1.0}"; exit 0;;
   esac
   case "${NPM_SHIM_VIEW:-e404}" in
     e404) echo '{"error":{"code":"E404","summary":"Not Found"}}'; exit 1;;
@@ -387,6 +388,18 @@ def main():
     chk("publish: entry failure => PARTIAL_PUBLISH", r.returncode != 0 and "PARTIAL_PUBLISH" in r.stderr + r.stdout,
         r.stderr + r.stdout)
     chk("publish: platform still attempted first", log.count("npm publish") == 2, log)
+
+    with patch(__name__ + ".VERSION", "0.3.0"):
+        vm = {"NPM_TAG": "latest", "NPM_PROVENANCE": "false",
+              "GITHUB_ACTIONS": "", "GITLAB_CI": "", "NPM_SHIM_LATEST": VERSION}
+        r, log = run_publish(sandbox(tmp / "vm"), vm)
+        chk("VM stable uses explicit opt-out twice", r.returncode == 0 and
+            log.count("--no-provenance") == 2 and log.count("--tag latest") == 2
+            and log.count("dist-tags.latest") == 2, r.stderr + log)
+        r, log = run_publish(sandbox(tmp / "stale"), dict(vm, NPM_SHIM_LATEST="0.1.0"))
+        chk("stale latest rejected", r.returncode != 0 and "check registry" in r.stderr)
+        r, log = run_publish(sandbox(tmp / "ci"), dict(vm, GITHUB_ACTIONS="true"))
+        chk("CI downgrade rejected", r.returncode != 0 and not log)
 
     # ---------- importable npm identity (verify() result) ----------
     sys.path.insert(0, str(SCRIPTS))
