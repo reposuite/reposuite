@@ -1,10 +1,10 @@
 # Release checklist
 
-1. Tag the private Go repo with the release version.
-2. Confirm binaries are uploaded to GitHub Releases under `vX.Y.Z`.
-3. Bump npm wrapper version in `package.json`.
-4. Run `npm pack` and validate contents.
-5. Run `npm publish`.
-6. Verify with `npm view reposuite` and install test.
-7. Optionally run `npm run smoke:install` to validate installer scaffolding.
-8. If testing a specific release asset, set `REPOSUITE_VERSION=vX.Y.Z` before install.
+From 0.3.0 onward, follow the [staged release procedure](RELEASING.md).
+Agents must never publish directly.
+
+1. Review and record both SHA256 hashes. Recheck the exact approved tarballs without rebuilding.
+2. Stage platform then entry with a **Read and write (stage only)** token.
+3. Send both stage IDs to the owner for [manual approval](https://www.npmjs.com/staging).
+4. The owner approves the platform first, confirms availability, then approves the entry.
+5. Verify the tag and smoke-test the install.
