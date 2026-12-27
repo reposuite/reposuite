@@ -13,14 +13,15 @@ You can set up a remote machine over SSH or ask an agent to do it. The
 account owner can approve the connection from a phone or another computer.
 The remote machine needs no browser or access to the owner's GitHub credentials.
 
-### Instructions to send to an agent
+### Ask an agent
 
-> Install RepoSuite on this machine under the user account that will run it.
-> Check whether the Gateway is already paired. If it is, report its status
-> and stop. Otherwise, start pairing and send me the machine label, the
-> verification link and the reference code privately. Keep the command
-> running while I approve on my device. Then confirm the Gateway key and
-> whether it is online. Never send credentials or approve on my behalf.
+> Install RepoSuite on this VM.
+
+**For agents following this guide:** run the setup interactively under the
+intended OS user. If the Gateway is already paired, report its status and
+stop. Otherwise, offer the owner the pairing link and code privately,
+keep the command running, and verify the connection after approval.
+Leave sign-in and approval to the owner.
 
 ### 1. On the machine running the Gateway
 
