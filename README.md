@@ -4,36 +4,81 @@
 
 RepoSuite is a cloud-managed AI development platform connecting your
 computers, projects, and AI agents into one workspace. The `reposuite`
-CLI installs and manages the local RepoSuite runtime — Gateway (local
-project authority over a private Unix socket), Relay (structured native
-agent sessions), and the Connector (outbound-only WSS link to RepoSuite
-Control) — as ordinary per-user systemd services. No root, no inbound
-ports.
+CLI installs the local Gateway and Relay as per-user services. The Gateway
+connects to RepoSuite Control over outbound WSS. No inbound ports are needed.
 
-## Install
+## Install and pair a Gateway
+
+You can set up a remote machine over SSH or ask an agent to do it. The
+account owner can approve the connection from a phone or another computer.
+The remote machine needs no browser or access to the owner's GitHub credentials.
+
+### Ask an agent
+
+> Install RepoSuite on this VM.
+
+**For agents following this guide:** run the setup interactively under the
+intended OS user. If the Gateway is already paired, report its status and
+stop. Otherwise, offer the owner the pairing link and code privately,
+keep the command running, and verify the connection after approval.
+Leave sign-in and approval to the owner.
+
+### 1. On the machine running the Gateway
+
+Use Linux x64 with Node.js 18 or later, npm and a working user systemd
+session. Run the following as the intended OS user.
 
 ```bash
-npm install -g reposuite          # or reposuite@beta
+npm install -g reposuite
+reposuite setup
+reposuite status
 ```
 
-## Get started
+If `paired: yes` appears, keep the current binding. If you want to pair
+later, stop here and run `reposuite pair` when the owner is ready.
+
+On versions that offer pairing during setup, choose **Y** to start now or
+**N** to defer. If pairing has already started, skip the separate command.
+If setup finishes without a prompt, start pairing explicitly:
 
 ```bash
-reposuite setup                   # install versioned runtime + user services
-reposuite doctor                  # readiness checks
-reposuite pair                    # approve this machine in the browser
-reposuite status                  # service + pairing + activation state
+reposuite pair
 ```
 
-Optionally suggest a label and key for the Owner to review and edit:
+To suggest a display name and key, use `reposuite pair --label "Build VM" --key BUILD`
+instead. The owner reviews both values before approval.
+
+Keep the command running. Send the **full verification URL** and the
+**reference code** from the terminal to the owner in a private message.
+Include the machine label so the owner can identify the request. The CLI
+waits up to 10 minutes.
+
+### 2. On the owner's device
+
+1. Open the link for the machine you asked to connect. Check the site
+   address before signing in. For production, use `https://app.reposuite.com`.
+2. Sign in with GitHub. Compare the code in the browser with the code
+   from the terminal. If the codes differ or the request is unexpected,
+   decline it.
+3. Review the Gateway name and key, then approve. The Gateway completes
+   pairing automatically.
+
+### 3. Verify on the Gateway machine
 
 ```bash
-reposuite pair --label "Work Linux" --key WRK
+reposuite status
+reposuite doctor
 ```
 
-These are unverified device suggestions, not authorization. When the key is
-omitted, a four-character suggestion is derived from the label. The Owner
-must compare the reference code and approve the final values in the browser.
+Check for both `paired: yes` and `cloud online: yes`. The latter includes
+the Gateway key. Run `doctor` after approval because it checks pairing too.
+
+- **Expired or declined** — when the owner is ready, run `reposuite pair`
+  again and use the fresh link and code. No reinstall is necessary.
+- **Paired but offline** — check `reposuite doctor` and outbound connectivity.
+  Keep the existing pairing.
+
+### Bind a project checkout
 
 Bind a project checkout for agent execution:
 
@@ -51,8 +96,8 @@ reposuite rollback                # re-activate the previous runtime version
 
 ## Services
 
-Three `systemd --user` units: `reposuite-rsg`, `reposuite-rsr`,
-`reposuite-connector`. Enable user lingering for boot persistence
+The current CLI manages two `systemd --user` units, `reposuite-gateway.service`
+and `reposuite-relay.service`. Enable user lingering for boot persistence
 (`loginctl enable-linger $USER`). State lives under
 `~/.local/share/reposuite*` and `~/.reposuite` — preserved across
 upgrades and `uninstall` unless `purge-state` is run explicitly.
