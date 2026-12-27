@@ -177,13 +177,16 @@ impl Migration {
         fs::File::open(&failed)?.sync_all()?;
         let a = std::ffi::CString::new(failed.as_os_str().as_encoded_bytes())?;
         let b = std::ffi::CString::new(self.store.as_os_str().as_encoded_bytes())?;
+        // The self-contained musl target lacks the renameat2 wrapper.
+        // Both C strings remain alive through the synchronous syscall.
         if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD as libc::c_long,
                 a.as_ptr(),
-                libc::AT_FDCWD,
+                libc::AT_FDCWD as libc::c_long,
                 b.as_ptr(),
-                libc::RENAME_EXCHANGE,
+                libc::RENAME_EXCHANGE as libc::c_ulong,
             )
         } != 0
         {
