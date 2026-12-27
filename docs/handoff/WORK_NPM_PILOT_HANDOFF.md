@@ -221,11 +221,11 @@ console.log(found);
 echo "pins_file=$PINS_FILE"
 cat "$PINS_FILE"
 
-# 4. Initialize versioned runtime and enable/start the two user services
+# 4. Initialize versioned runtime and enable/start the reposuited user service
 reposuite setup
 
-# 5. Verify systemd user services and CLI status
-systemctl --user is-active reposuite-gateway.service reposuite-relay.service
+# 5. Verify the systemd user service and CLI status
+systemctl --user is-active reposuited.service
 reposuite status
 
 # 6. Pre-pair doctor check: pre-pair, services, and cloud transport enabled must be 'ok';
@@ -275,7 +275,7 @@ stat -c '%a %n' \
 - **PASS**:
   - `reposuite version` equals `$TARGET_VER`; `~/.npmrc` is unmodified.
   - `PINS.txt` resolved dynamically from `@reposuite/linux-x64/bin/PINS.txt` matches the expected commit pins (`go=go1.27.1`, `rustc 1.93.1`).
-  - `reposuite-gateway.service` and `reposuite-relay.service` are both `active`.
+  - `reposuited.service` is `active`.
   - `reposuite doctor` reports `ok` on all 9 pre-pair/service/transport checks and `FAIL` only on `gateway paired (durable identity)`.
   - Relay listens only on `127.0.0.1:<LISTEN_PORT>`, directories are `700`, and `gateway.env`, `api.token`, `daemon.json` are `600`.
 - **STOP CONDITION**:
@@ -612,11 +612,11 @@ WORK is in a partial-install state: `0.3.0-beta.1` copied under `versions/`, two
   # fixed CLI reaps the two orphans (exe under versions/, units not active),
   # rewrites unit files, activates current, health-waits with leg diagnostics
   reposuite setup
-  systemctl --user is-active reposuite-gateway.service reposuite-relay.service
+  systemctl --user is-active reposuited.service
   reposuite status        # activated version: 0.3.0-beta.2
   reposuite doctor        # all ok except 'gateway paired (durable identity)'
   stat -c '%a %n' "$DATA_ROOT" "$DATA_ROOT/gateway.env"
   ```
-  Success criteria: both units `active`, `current` → `versions/0.3.0-beta.2`, `status` shows activation, `doctor` fails only on `gateway paired`. State preserved: `gateway/store`, `relay/` data and config are NOT deleted — the recovery reuses them.
+  Success criteria: `reposuited.service` active, `current` → `versions/0.3.0-beta.2`, `status` shows activation, `doctor` fails only on `gateway paired`. State preserved: `gateway/store`, `relay/` data and config are NOT deleted — the recovery reuses them.
   On ANY failure: run no further commands; capture `reposuite status`, `systemctl --user status reposuite-*.service --no-pager`, bounded `journalctl --user -u 'reposuite-*' -n 200`, publish as `docs/pilots/work/recovery-R2.md`, and STOP.
   Pairing (Phase C) and `agent_exec` stay disabled until separate Owner authorization after R2 PASS.
