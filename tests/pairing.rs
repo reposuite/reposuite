@@ -9,6 +9,10 @@ struct Gateway(PathBuf, UnixListener, Child);
 
 impl Gateway {
     fn start(name: &str, state: &str) -> Self {
+        Self::command(name, state, &[])
+    }
+
+    fn command(name: &str, state: &str, args: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!("rs-{}-{name}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let dir = root.join("reposuite");
@@ -23,6 +27,7 @@ impl Gateway {
         socket.set_nonblocking(true).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_reposuite"))
             .arg("pair")
+            .args(args)
             .env_clear()
             .env("HOME", &root)
             .env("PATH", &root)
@@ -36,6 +41,18 @@ impl Gateway {
     }
 
     fn reply(&self, route: &str, body: &str) {
+        self.respond(route, "200 OK", body);
+    }
+
+    fn conflict(&self, route: &str, code: &str) {
+        self.respond(
+            route,
+            "409 Conflict",
+            &serde_json::json!({"error":{"code":code,"message":"opaque"}}).to_string(),
+        );
+    }
+
+    fn respond(&self, route: &str, status: &str, body: &str) {
         let start = Instant::now();
         let mut conn = loop {
             if let Ok((conn, _)) = self.1.accept() {
@@ -49,7 +66,7 @@ impl Gateway {
         assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(route));
         write!(
             conn,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         )
@@ -103,10 +120,16 @@ impl Drop for Gateway {
 fn ctrl_c_cancels() {
     let mut g = Gateway::start("interrupt", "{}");
     g.begin(600);
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(g.2.stdout.as_mut().unwrap());
+    let mut prompt = String::new();
+    while !prompt.contains("Ctrl-C") {
+        assert_ne!(reader.read_line(&mut prompt).unwrap(), 0);
+    }
     unsafe {
         assert_eq!(libc::kill(g.2.id() as i32, libc::SIGINT), 0);
     }
-    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
     assert!(g.finish(1).contains("interrupted"));
 }
 
@@ -114,7 +137,7 @@ fn ctrl_c_cancels() {
 fn expiry_stops_before_poll() {
     let mut g = Gateway::start("expiry", "{}");
     g.begin(1);
-    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
     assert!(g.finish(1).contains("timed out"));
 }
 
@@ -157,8 +180,58 @@ fn restart_checks_connectivity_for_durable_credentials() {
 fn test_gateway_rejects_production_link_without_displaying_it() {
     let mut g = Gateway::start("origin", "{}");
     g.reply("POST /v1/cloud/pair-begin", r#"{"pair_id":"id","verification_url_complete":"https://app.reposuite.com/pair?r=id","user_code":"ABC","expires_in":600}"#);
-    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
     let output = g.finish(1);
     assert!(output.contains("invalid pairing URL"));
     assert!(!output.contains("app.reposuite.com"));
+}
+
+#[test]
+fn status_conflict_stops_polling_with_recovery_steps() {
+    let mut g = Gateway::start("status-conflict", "{}");
+    g.begin(600);
+    g.conflict("POST /v1/cloud/pair-status", "pair_recovery_required");
+    let out = g.finish(1);
+    assert!(
+        out.contains("pair_recovery_required")
+            && out.contains("Control")
+            && out.contains("reposuite pair --cancel")
+    );
+}
+
+#[test]
+fn manual_cancel_bypasses_resume_and_requires_confirmation() {
+    let mut g = Gateway::command("cancel", DURABLE, &["--cancel"]);
+    g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
+    assert!(g.finish(0).contains("pairing cancelled"));
+    let mut g = Gateway::command("unconfirmed", "{}", &["--cancel"]);
+    g.reply("POST /v1/cloud/pair-cancel", "{}");
+    assert!(g.finish(1).contains("did not confirm"));
+}
+
+#[test]
+fn manual_cancel_reports_distinct_conflicts() {
+    for (code, guidance) in [
+        ("pair_registration_consumed", "revoke the orphan"),
+        ("pair_check_control", "revoke any orphan"),
+        ("pair_connecting", "reposuite status"),
+        ("pair_rejected", "Start again"),
+        ("pair_recovery_required", "Check registration in Control"),
+    ] {
+        let mut g = Gateway::command(code, "{}", &["--cancel"]);
+        g.conflict("POST /v1/cloud/pair-cancel", code);
+        let out = g.finish(1);
+        assert!(out.contains(code) && out.contains(guidance));
+        assert!(!out.contains("pairing cancelled"));
+    }
+}
+
+#[test]
+fn invalid_session_preserves_cancel_conflict() {
+    let mut g = Gateway::start("mismatch", "{}");
+    g.reply("POST /v1/cloud/pair-begin", r#"{"pair_id":"other","verification_url_complete":"https://test.invalid/pair?r=id","user_code":"ABC","expires_in":600}"#);
+    g.conflict("POST /v1/cloud/pair-cancel", "pair_registration_consumed");
+    let out = g.finish(1);
+    assert!(out.contains("invalid pairing URL") && out.contains("pair_registration_consumed"));
+    assert!(!out.contains("https://"));
 }
