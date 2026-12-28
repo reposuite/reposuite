@@ -43,7 +43,16 @@ fn paths() -> Paths {
 }
 fn die(msg: &str) -> ! { eprintln!("reposuite: {msg}"); std::process::exit(1) }
 fn ok(msg: &str) { println!("reposuite: {msg}") }
-fn mkdir700(p: &Path) { let _ = fs::create_dir_all(p); let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700)); }
+fn mkdir700(p: &Path) {
+    if !p.exists() {
+        if let Some(parent) = p.parent() {
+            if !parent.exists() { mkdir700(parent); }
+        }
+        fs::create_dir(p).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", p.display())));
+    }
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| die(&format!("cannot chmod 700 {}: {e}", p.display())));
+}
 fn have(cmd: &str) -> bool {
     env::var("PATH").map(|p| p.split(':').any(|d| Path::new(d).join(cmd).exists())).unwrap_or(false)
 }
@@ -1082,6 +1091,10 @@ fn main() {
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let _lock = match sub.as_slice() {
         ["setup", ..] | ["update", "apply"] | ["update-apply" | "rollback" | "start" | "stop" | "restart" | "uninstall" | "purge-state" | "migrate", ..] => {
+            if matches!(sub.as_slice(), ["setup", ..]) && env::var_os("XDG_DATA_HOME").is_none() {
+                mkdir700(&home().join(".local"));
+                mkdir700(&home().join(".local/share"));
+            }
             if !p.root.exists() { mkdir700(&p.root); }
             Some(upgrade::lock(&p))
         }
