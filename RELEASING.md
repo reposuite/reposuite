@@ -1,6 +1,6 @@
 # Releasing RepoSuite
 
-Lifecycle: Development → RC → Tests → Independent Review → Approval → Publish → Smoke.
+Lifecycle: Development → RC → Tests → Independent Review → Artifact approval → Stage → Owner approval → Smoke.
 
 ## Prepare
 ```bash
@@ -17,16 +17,35 @@ bash scripts/release/package.sh    # tarballs + SHA256SUMS + manifest.json
 bash scripts/release/verify.sh     # hashes, no secrets, metadata
 ```
 
-## Publish (Owner-approved, after independent review)
-- **CI path (preferred):** Actions → "release" → choose dist-tag (`beta`/`latest`);
-  the protected `release` environment requires Owner approval before any step
-  runs. Uses npm Trusted Publishing (OIDC) — no tokens in CI.
-- **Local (requires npm auth):** `NPM_TAG=beta bash scripts/release/publish.sh --approve`
-- `DRY_RUN=1` performs a non-publishing dry run.
-- Publishing refuses to reuse an already-published version.
-- GitHub Release: tag `v<version>`, attach `release-artifacts/` tarballs +
-  `SHA256SUMS` + `manifest.json` (component SHAs).
-- Never publish to `latest` without Owner approval.
+## Stage approved artifacts
 
-## Post-publish smoke
-`bash scripts/release/smoke.sh` — clean-HOME install + CLI sanity.
+Starting with 0.3.0 all releases use npm staged publishing. Agents must never
+publish directly or approve staged packages. Use npm 11.21.3 with a token
+limited to **Read and write (stage only)**.
+
+Record both SHA256 digests in the review and retain an independent approved
+copy of SHA256SUMS. Use the exact reviewed tarballs and manifest without
+rebuilding or repacking. Keep the same pins exported.
+
+```bash
+cmp /path/to/approved/SHA256SUMS release-artifacts/SHA256SUMS || exit 1
+NPM_TAG=latest bash scripts/release/publish.sh --approve
+```
+
+Use beta (the default) for prereleases. Prefix the staging command with
+`DRY_RUN=1` to simulate uploads. The flag `--approve` confirms artifact
+review only. The script rechecks SHA256 and requires explicit E404 responses
+for both versions. It runs `npm stage publish` for platform then entry,
+waiting for each to reach staged status in `npm stage list`. Inspect staging
+before retrying a failure since an upload may have succeeded.
+
+## Owner approval and smoke test
+
+Send the owner both stage IDs, versions, tag, SHA256 hashes and the
+[npm staging link](https://www.npmjs.com/staging). The owner manually
+approves @reposuite/linux-x64 first. Confirm availability with
+`npm view @reposuite/linux-x64@<version> version` before approving reposuite.
+
+Check `npm view reposuite dist-tags` and run
+`bash scripts/release/smoke.sh reposuite@<version>`. Attach the approved
+tarballs, SHA256SUMS and manifest.json to the GitHub release tagged v<version>.

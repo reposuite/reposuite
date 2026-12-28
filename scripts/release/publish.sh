@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Publish the EXACT verified tarballs in release-artifacts/ — never re-packs
-# directories at publication. Requires --approve after review.
-# Trusted Publishing (OIDC via CI) provides auth; no tokens here.
+# Staged only. Agents must never publish directly or approve on npm.
+# --approve confirms artifact review only.
 set -euo pipefail
 [ "${1:-}" = "--approve" ] || { echo "publish: pass --approve after review" >&2; exit 1; }
 TAG="${NPM_TAG:-beta}"
@@ -46,35 +45,47 @@ if code != "E404":
 PY
 }
 
-# Absence preflight runs for real and dry runs — only the post-publish
-# dist-tag checks are skipped under DRY_RUN.
 registry_absent "reposuite@$V"
 registry_absent "@reposuite/linux-x64@$V"
-if [ -z "${DRY_RUN:-}" ]; then
-  # Existing latest must survive this publish untouched.
-  npm view reposuite dist-tags.latest --json > "$TMP/latest.before" 2>"$TMP/latest.err" \
-    || { echo "publish: could not read dist-tags.latest pre-flight" >&2; exit 1; }
-fi
 
-DRY=""; [ -n "${DRY_RUN:-}" ] && DRY="--dry-run"
+DRY=()
+[ -z "${DRY_RUN:-}" ] || DRY=(--dry-run)
 
-# Platform package FIRST — the entry optionalDependency must resolve.
-npm publish "$PLAT" --tag "$TAG" --access public --provenance --ignore-scripts $DRY
-echo "publish: platform @reposuite/linux-x64@$V -> $TAG ${DRY_RUN:+(dry-run)}"
-if ! npm publish "$ENTRY" --tag "$TAG" --access public --provenance --ignore-scripts $DRY; then
-  echo "publish: PARTIAL_PUBLISH — platform published, entry FAILED; manual review required" >&2
+stage_package() {
+  local name=$1 tarball=$2 result attempt
+  npm stage publish "$tarball" --tag "$TAG" --access public --ignore-scripts "${DRY[@]}" || return 1
+  [ -z "${DRY_RUN:-}" ] || return 0
+
+  echo "Review $name@$V at https://www.npmjs.com/staging"
+  for attempt in {1..30}; do
+    npm stage list "$name" --json > "$TMP/list.json" || return 1
+    result=$(python3 - "$TMP/list.json" "$name" "$V" "$TAG" <<'PY'
+import json, sys
+path, name, version, tag = sys.argv[1:]
+matches = [row for row in json.load(open(path))
+           if (row["packageName"], row["version"], row["tag"]) == (name, version, tag)]
+if matches:
+    row, = matches
+    if row["status"] == "staged" and row["id"]:
+        print(row["id"])
+    elif row["status"] != "validating":
+        sys.exit(f"Unexpected stage record: {row}")
+PY
+    ) || return 1
+    if [ -n "$result" ]; then
+      echo "Staged $name@$V ($TAG) — stage ID $result"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "Could not confirm staging of $name@$V — inspect npm before retrying" >&2
+  return 1
+}
+
+# The owner must also approve the platform first so the dependency resolves.
+stage_package @reposuite/linux-x64 "$PLAT"
+if ! stage_package reposuite "$ENTRY"; then
+  echo "Entry step failed after platform step — check https://www.npmjs.com/staging before retrying" >&2
   exit 1
 fi
-echo "publish: entry reposuite@$V -> $TAG ${DRY_RUN:+(dry-run)}"
-
-if [ -z "${DRY_RUN:-}" ]; then
-  npm view reposuite dist-tags.latest --json > "$TMP/latest.after" 2>"$TMP/latest.err" \
-    || { echo "publish: could not re-read dist-tags.latest" >&2; exit 1; }
-  if ! cmp -s "$TMP/latest.before" "$TMP/latest.after"; then
-    echo "publish: dist-tags.latest changed during publish — refusing silent drift" >&2
-    diff "$TMP/latest.before" "$TMP/latest.after" >&2 || true
-    exit 1
-  fi
-  echo "publish: dist-tags.latest unchanged: $(tr -d '[:space:]' < "$TMP/latest.after")"
-fi
-echo "publish: $V -> $TAG ${DRY_RUN:+(dry-run)} complete"
+echo "${DRY_RUN:+Dry run of }staging complete for $V ($TAG)"

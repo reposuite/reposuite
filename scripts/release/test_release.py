@@ -8,7 +8,7 @@ no providers, no mutation of real release-artifacts). Run from repo root:
 
 Covers: verify_artifacts good/missing/extra/forged cases, prepare.sh
 untracked-file rejection in an isolated clone, and publish.sh argument
-exactness/order/tag rules/registry preflight/PARTIAL_PUBLISH via an npm
+exactness/order/tag rules/registry preflight/partial staging via an npm
 PATH shim.
 """
 
@@ -185,23 +185,25 @@ def npm_shim(root):
     shim.write_text("""#!/usr/bin/env bash
 echo "npm $*" >> "$NPM_SHIM_LOG"
 if [ "$1" = view ]; then
-  case " $* " in
-    *" dist-tags.latest "*) echo '"0.1.0"'; exit 0;;
-  esac
   case "${NPM_SHIM_VIEW:-e404}" in
     e404) echo '{"error":{"code":"E404","summary":"Not Found"}}'; exit 1;;
     e500) echo '{"error":{"code":"E500","summary":"Internal Error"}}'; exit 1;;
     exists) echo '["0.3.0-beta.1"]'; exit 0;;
   esac
 fi
-if [ "$1" = publish ]; then
-  case "${NPM_SHIM_FAIL_PUBLISH:-none}" in
-    platform) [[ "$2" == *linux-x64* ]] && exit 1;;
-    entry) [[ "$2" != *linux-x64* ]] && exit 1;;
-  esac
+[ "$1" = stage ] || exit 2
+if [ "$2" = publish ]; then
+  [[ "$3" != *linux-x64* && "$NPM_SHIM_FAIL" = entry ]] && exit 1
   exit 0
 fi
-exit 0
+[ "$2" = list ] || exit 2
+status=${NPM_SHIM_STATUS:-staged}
+if [ "$status" = validating ] && ! grep -q 'stage list' "$NPM_SHIM_LOG.seen" 2>/dev/null; then
+  echo 'stage list' > "$NPM_SHIM_LOG.seen"
+elif [ "$status" = validating ]; then
+  status=staged
+fi
+printf '[{"packageName":"%s","version":"%s","tag":"%s","id":"id-%s","status":"%s"}]' "$3" "$SHIM_VERSION" "${NPM_TAG:-beta}" "$3" "$status"
 """)
     shim.chmod(0o755)
     return bindir
@@ -211,7 +213,7 @@ def run_publish(root, env_extra):
     log = Path(root) / "npm-shim.log"
     env = dict(os.environ,
                PATH=f"{npm_shim(root)}:{os.environ['PATH']}",
-               NPM_SHIM_LOG=str(log),
+               NPM_SHIM_LOG=str(log), SHIM_VERSION=VERSION, NPM_TAG="beta", DRY_RUN="",
                GATEWAY_SHA=GW, RELAY_SHA=RY)
     env.update(env_extra)
     r = subprocess.run(["bash", "scripts/release/publish.sh", "--approve"],
@@ -356,37 +358,58 @@ def main():
     pub = sandbox(tmp / "pub")
     r, log = run_publish(pub, {"DRY_RUN": "1"})
     chk("publish dry-run rc=0", r.returncode == 0, r.stderr)
-    lines = [l for l in log.splitlines() if l.startswith("npm publish")]
-    chk("publish: exactly 2 npm publish calls", len(lines) == 2, log)
+    lines = [l for l in log.splitlines() if l.startswith("npm stage publish")]
+    chk("publish: exactly 2 npm stage publish calls", len(lines) == 2, log)
     if len(lines) == 2:
         chk("publish: platform before entry", "linux-x64" in lines[0] and "linux-x64" not in lines[1])
         chk("publish: exact absolute tgz args",
             f'"{pub}/release-artifacts/reposuite-linux-x64-{VERSION}.tgz"' in lines[0] or
             f"{pub}/release-artifacts/reposuite-linux-x64-{VERSION}.tgz" in lines[0])
-        chk("publish: --provenance --ignore-scripts --dry-run present",
-            all(x in lines[0] for x in ("--provenance", "--ignore-scripts", "--dry-run", "--tag beta")))
+        chk("publish: --access public --ignore-scripts --dry-run present",
+            all(x in lines[0] for x in ("--access public", "--ignore-scripts", "--dry-run", "--tag beta")))
     chk("publish: no re-pack (no npm pack)", "npm pack" not in log)
 
+    tampered = sandbox(tmp / "pub-tampered")
+    (tampered / "release-artifacts" / f"reposuite-{VERSION}.tgz").write_bytes(b"changed")
+    r, log = run_publish(tampered, {})
+    chk("SHA256 mismatch stops staging before npm", r.returncode != 0
+        and "sha256 mismatch" in r.stderr + r.stdout and not log, r.stderr)
+
     r, log = run_publish(sandbox(tmp / "pub-latest"), {"NPM_TAG": "latest"})
-    chk("publish: prerelease+latest denied before npm", r.returncode != 0 and "npm publish" not in log)
+    chk("publish: prerelease+latest denied before npm", r.returncode != 0 and "npm stage publish" not in log)
 
     r, log = run_publish(sandbox(tmp / "pub-e404"), {})
-    chk("publish: E404 absence accepted, full publish", r.returncode == 0 and log.count("npm publish") == 2,
+    chk("publish: E404 absence accepted, full publish", r.returncode == 0 and log.count("npm stage publish") == 2,
         r.stderr + log)
-    chk("publish: dist-tag guard ran (3 view calls)", log.count("npm view") >= 3, log)
+    chk("stage checks and owner handoff", log.count("npm stage list") == 2
+        and "dist-tags.latest" not in log and "npm publish" not in log
+        and all(x in r.stdout for x in ("id-@reposuite/linux-x64", "id-reposuite",
+                                        "https://www.npmjs.com/staging")), log)
+
+    r, log = run_publish(sandbox(tmp / "pub-invalid"), {"NPM_SHIM_STATUS": "failed"})
+    chk("failed platform validation stops entry", r.returncode != 0
+        and log.count("npm stage publish") == 1, log)
+
+    from unittest.mock import patch
+    with patch(__name__ + ".VERSION", "0.3.0"):
+        r, log = run_publish(sandbox(tmp / "stable"), {"NPM_TAG": "latest",
+                                                       "NPM_SHIM_STATUS": "validating"})
+        chk("stable latest waits for staging", r.returncode == 0
+            and log.count("npm stage list") == 3 and log.count("--tag latest") == 2,
+            r.stderr + log)
 
     r, log = run_publish(sandbox(tmp / "pub-e500"), {"NPM_SHIM_VIEW": "e500"})
-    chk("publish: E500 aborts before npm publish", r.returncode != 0 and "npm publish" not in log,
+    chk("publish: E500 aborts before npm stage publish", r.returncode != 0 and "npm stage publish" not in log,
         r.stderr + log)
 
     r, log = run_publish(sandbox(tmp / "pub-exists"), {"NPM_SHIM_VIEW": "exists"})
-    chk("publish: existing version aborts before publish", r.returncode != 0 and "npm publish" not in log,
+    chk("publish: existing version aborts before publish", r.returncode != 0 and "npm stage publish" not in log,
         r.stderr + log)
 
-    r, log = run_publish(sandbox(tmp / "pub-partial"), {"NPM_SHIM_FAIL_PUBLISH": "entry"})
-    chk("publish: entry failure => PARTIAL_PUBLISH", r.returncode != 0 and "PARTIAL_PUBLISH" in r.stderr + r.stdout,
+    r, log = run_publish(sandbox(tmp / "pub-partial"), {"NPM_SHIM_FAIL": "entry"})
+    chk("publish: entry failure => partial staging", r.returncode != 0 and "Entry step failed" in r.stderr + r.stdout,
         r.stderr + r.stdout)
-    chk("publish: platform still attempted first", log.count("npm publish") == 2, log)
+    chk("publish: platform still attempted first", log.count("npm stage publish") == 2, log)
 
     # ---------- importable npm identity (verify() result) ----------
     sys.path.insert(0, str(SCRIPTS))
