@@ -533,7 +533,7 @@ fn parse_pair_options(args: &[&str]) -> Result<PairOptions, String> {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i];
-        let value = args.get(i + 1).ok_or_else(|| format!("{flag} requires a value"))?.trim();
+        let value = args.get(i + 1).ok_or("pair option requires a value")?.trim();
         match flag {
             "--initiate" if opts.initiate.is_none() => {
                 if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -557,7 +557,7 @@ fn parse_pair_options(args: &[&str]) -> Result<PairOptions, String> {
                 }
                 opts.key = Some(key);
             }
-            _ => return Err(format!("unknown or duplicate pair option: {flag}")),
+            _ => return Err("unknown or duplicate pair option".into()),
         }
         i += 2;
     }
@@ -701,6 +701,9 @@ extern "C" fn interrupt_pair(_: libc::c_int) {
 }
 
 fn cmd_pair(p: &Paths, opts: &PairOptions) {
+    if opts.initiate.is_some() && binding(p) != Binding::Missing {
+        die("cannot start initiation: gateway already paired or pairing in progress");
+    }
     resume_pairing(p, false);
     // Browser device-authorization flow (ADR-PAIR-001): the gateway daemon
     // owns the device_secret. The app initiation token is provided in argv.

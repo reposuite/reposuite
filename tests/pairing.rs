@@ -284,3 +284,29 @@ fn invalid_session_preserves_cancel_conflict() {
     assert!(out.contains("invalid pairing URL") && out.contains("pair_registration_consumed"));
     assert!(!out.contains("https://"));
 }
+
+#[test]
+fn initiation_errors_never_print_token() {
+    let token = "a".repeat(64);
+    for (name,args) in [("equals",vec![format!("--initiate={token}")]),("missing-label",vec!["--label".into(),"--initiate".into(),token.clone()])] {
+        let root=std::env::temp_dir().join(format!("rs-{}-{}",std::process::id(),name));
+        fs::create_dir_all(&root).unwrap();
+        let out=Command::new(env!("CARGO_BIN_EXE_reposuite")).arg("pair").args(&args).env("HOME",&root).output().unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn initiation_rejects_existing_binding() {
+    let token="a".repeat(64);
+    for (name,state) in [("init-durable",DURABLE),("init-pending",r#"{"pending_invite":"inv_id.secret","invite_server":"wss://test.invalid/gateway"}"#)] {
+        let mut g=Gateway::command(name,state,&["--initiate",&token]);
+        let output=g.finish(1);
+        assert!(output.contains("already paired or pairing in progress"));
+        assert!(!output.contains("ONLINE"));
+        assert!(!output.contains(&token));
+    }
+}
