@@ -1092,8 +1092,15 @@ fn main() {
     let _lock = match sub.as_slice() {
         ["setup", ..] | ["update", "apply"] | ["update-apply" | "rollback" | "start" | "stop" | "restart" | "uninstall" | "purge-state" | "migrate", ..] => {
             if matches!(sub.as_slice(), ["setup", ..]) && env::var_os("XDG_DATA_HOME").is_none() {
-                mkdir700(&home().join(".local"));
-                mkdir700(&home().join(".local/share"));
+                for dir in [home().join(".local"), home().join(".local/share")] {
+                    if dir.exists() {
+                        let mode = fs::metadata(&dir).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", dir.display()))).permissions().mode() & 0o7777;
+                        if mode & 0o022 != 0 {
+                            let quoted = format!("'{}'", dir.display().to_string().replace('\'', "'\\''"));
+                            die(&format!("{} has mode {mode:04o} and is group/world writable; fix with: chmod 700 {quoted}", dir.display()));
+                        }
+                    } else { mkdir700(&dir); }
+                }
             }
             if !p.root.exists() { mkdir700(&p.root); }
             Some(upgrade::lock(&p))
