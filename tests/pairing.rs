@@ -105,6 +105,23 @@ impl Gateway {
         write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
     }
 
+    fn attempt_reply(&self, status: &str, body: &str) {
+        let start=Instant::now();
+        let mut conn=loop { if let Ok((c,_))=self.1.accept(){break c} assert!(start.elapsed()<Duration::from_secs(6)); std::thread::sleep(Duration::from_millis(10)); };
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request=Vec::new();
+        loop {
+            let mut buf=[0;4096];let n=conn.read(&mut buf).unwrap();assert!(n>0);request.extend_from_slice(&buf[..n]);
+            if let Some(end)=request.windows(4).position(|w|w==b"\r\n\r\n") {
+                let headers=std::str::from_utf8(&request[..end]).unwrap();
+                assert!(headers.starts_with("POST /v1/cloud/pair-status"));
+                let len:usize=headers.lines().find_map(|line| {let (k,v)=line.split_once(':')?;if k.eq_ignore_ascii_case("content-length"){v.trim().parse().ok()}else{None}}).unwrap();
+                if request.len()>=end+4+len {let payload:serde_json::Value=serde_json::from_slice(&request[end+4..end+4+len]).unwrap();assert_eq!(payload["pair_id"],"id");break;}
+            }
+        }
+        write!(conn,"HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+    }
+
     fn begin(&self, seconds: u64) {
         self.reply(
             "POST /v1/cloud/pair-begin",
@@ -153,10 +170,9 @@ fn initiation_waits_for_approval_and_completes() {
     let token = "a".repeat(64);
     let mut g = Gateway::command("initiated", "{}", &["--initiate", &token]);
     g.begin_initiated(&token);
-    g.reply("POST /v1/cloud/pair-status", r#"{"status":"pending"}"#);
-    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
-    g.reply("POST /v1/cloud/pair-status", r#"{"status":"authorized"}"#);
-    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
+    g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
     let output = g.finish(0);
     assert!(output.contains("approve the new pairing request in the App"));
     assert!(output.contains("ONLINE"));
@@ -309,4 +325,15 @@ fn initiation_rejects_existing_binding() {
         assert!(!output.contains("ONLINE"));
         assert!(!output.contains(&token));
     }
+}
+
+#[test]
+fn initiation_stale_waiter_cannot_report_online() {
+    let token="a".repeat(64);
+    let mut g=Gateway::command("stale-init", "{}", &["--initiate",&token]);
+    g.begin_initiated(&token);
+    g.attempt_reply("409 Conflict",r#"{"error":{"code":"pair_attempt_stale","message":"Pairing attempt is no longer current."}}"#);
+    let output=g.finish(1);
+    assert!(!output.contains("ONLINE"));
+    assert!(output.contains("no longer current"));
 }
