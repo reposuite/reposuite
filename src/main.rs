@@ -719,9 +719,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         Ok(v) => v,
         Err(e) => die(&format!("cannot start browser pairing: {e}")),
     };
-    let attempt = if opts.initiate.is_some() {
-        Some(begin.get("pair_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or_else(|| die("incomplete server response: missing pair_id")))
-    } else { None };
+    let attempt = Some(begin.get("pair_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or_else(|| die("incomplete server response: missing pair_id")));
     let expiry = if opts.initiate.is_some() {
         let expiry = begin.get("expires_in").and_then(|v| v.as_u64()).filter(|v| *v > 0)
             .unwrap_or_else(|| abort_pairing(p, "incomplete server response: missing expires_in", attempt));
@@ -729,7 +727,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         Some(expiry)
     } else {
         let (url, code, expiry) = pair_instructions(&begin, &cloud_endpoint(p)).unwrap_or_else(|msg| {
-            abort_pairing(p, msg, None)
+            abort_pairing(p, msg, attempt)
         });
         println!("reposuite: open {url}");
         println!("reposuite: enter the required code {code} on the pairing page");
@@ -743,41 +741,38 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
     };
     let start = Instant::now();
     let timeout = Duration::from_secs(expiry.unwrap_or(600));
+    let mut authorized = false;
     loop {
-        let last_poll = Instant::now();
-        loop {
-            if PAIR_INTERRUPTED.load(Ordering::Relaxed) {
-                abort_pairing(p, "pairing interrupted", attempt);
-            }
-            if start.elapsed() >= timeout {
-                abort_pairing(p, "pairing timed out", attempt);
-            }
-            if last_poll.elapsed() >= Duration::from_secs(3) { break; }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        if PAIR_INTERRUPTED.load(Ordering::Relaxed) { abort_pairing(p, "pairing interrupted", attempt); }
+        let checked_after_deadline = start.elapsed() >= timeout;
         if let Some(s) = cloud_pair_status(p, attempt).unwrap_or_else(|e| die(&e)) {
             match s.get("status").and_then(|v| v.as_str()).unwrap_or("unknown") {
-                "claimed" if attempt.is_some() => {
+                "claimed" => {
+                    if binding(p) != Binding::Durable { die("pairing recovery required: no durable credentials found"); }
                     unsafe { libc::signal(libc::SIGINT, previous); }
                     ok("cloud ONLINE (authenticated WSS)");
                     std::process::exit(0);
                 }
-                "claimed" => {
-                    unsafe { libc::signal(libc::SIGINT, previous); }
-                    resume_pairing(p, true);
-                }
-                // The daemon reports authorized only after handing the invite to hello.
-                "approved" | "authorized" if attempt.is_some() => {},
-                "approved" | "authorized" => {
-                    unsafe { libc::signal(libc::SIGINT, previous); }
-                    std::process::exit(wait_paired_online(p));
-                }
+                "approved" | "authorized" => authorized = true,
                 "cancelled" => die("pairing cancelled"),
                 "denied" => die("pairing denied"),
                 "expired" => die("pairing request expired — run 'reposuite pair' again"),
-                _ => {} // pending | throttled | unknown
+                _ => {}
             }
         }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            if !authorized {
+                if !checked_after_deadline { continue; }
+                abort_pairing(p, "pairing timed out", attempt);
+            }
+            if elapsed >= timeout + Duration::from_secs(15) {
+                die("gateway hello is still pending — check 'reposuite status'");
+            }
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        let delay = if remaining.is_zero() { Duration::from_millis(500) } else { remaining.min(Duration::from_millis(500)) };
+        std::thread::sleep(delay);
     }
 }
 

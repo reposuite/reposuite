@@ -105,7 +105,8 @@ impl Gateway {
         write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
     }
 
-    fn attempt_reply(&self, status: &str, body: &str) {
+    fn attempt_reply(&self, status: &str, body: &str) { self.attempt_response("POST /v1/cloud/pair-status", status, body); }
+    fn attempt_response(&self, route: &str, status: &str, body: &str) {
         let start=Instant::now();
         let mut conn=loop { if let Ok((c,_))=self.1.accept(){break c} assert!(start.elapsed()<Duration::from_secs(6)); std::thread::sleep(Duration::from_millis(10)); };
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -114,7 +115,7 @@ impl Gateway {
             let mut buf=[0;4096];let n=conn.read(&mut buf).unwrap();assert!(n>0);request.extend_from_slice(&buf[..n]);
             if let Some(end)=request.windows(4).position(|w|w==b"\r\n\r\n") {
                 let headers=std::str::from_utf8(&request[..end]).unwrap();
-                assert!(headers.starts_with("POST /v1/cloud/pair-status"));
+                assert!(headers.starts_with(route));
                 let len:usize=headers.lines().find_map(|line| {let (k,v)=line.split_once(':')?;if k.eq_ignore_ascii_case("content-length"){v.trim().parse().ok()}else{None}}).unwrap();
                 if request.len()>=end+4+len {let payload:serde_json::Value=serde_json::from_slice(&request[end+4..end+4+len]).unwrap();assert_eq!(payload["pair_id"],"id");break;}
             }
@@ -172,6 +173,7 @@ fn initiation_waits_for_approval_and_completes() {
     g.begin_initiated(&token);
     g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
     g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
+    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
     g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
     let output = g.finish(0);
     assert!(output.contains("approve the new pairing request in the App"));
@@ -184,6 +186,7 @@ fn initiation_waits_for_approval_and_completes() {
 fn ctrl_c_cancels() {
     let mut g = Gateway::start("interrupt", "{}");
     g.begin(600);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(g.2.stdout.as_mut().unwrap());
     let mut prompt = String::new();
@@ -193,7 +196,7 @@ fn ctrl_c_cancels() {
     unsafe {
         assert_eq!(libc::kill(g.2.id() as i32, libc::SIGINT), 0);
     }
-    g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
+    g.attempt_response("POST /v1/cloud/pair-cancel", "200 OK", r#"{"ok":true}"#);
     assert!(g.finish(1).contains("interrupted"));
 }
 
@@ -201,6 +204,9 @@ fn ctrl_c_cancels() {
 fn expiry_stops_before_poll() {
     let mut g = Gateway::start("expiry", "{}");
     g.begin(1);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
     g.reply("POST /v1/cloud/pair-cancel", r#"{"ok":true}"#);
     assert!(g.finish(1).contains("timed out"));
 }
@@ -336,4 +342,33 @@ fn initiation_stale_waiter_cannot_report_online() {
     let output=g.finish(1);
     assert!(!output.contains("ONLINE"));
     assert!(output.contains("no longer current"));
+}
+
+#[test]
+fn manual_waiter_rejects_replaced_attempt() {
+    let mut g=Gateway::start("manual-stale", "{}");
+    g.begin(600);
+    g.attempt_reply("409 Conflict",r#"{"error":{"code":"pair_attempt_stale","message":"Pairing attempt is no longer current."}}"#);
+    let out=g.finish(1);assert!(!out.contains("ONLINE"));assert!(out.contains("no longer current"));
+}
+
+#[test]
+fn short_lifetime_polls_before_expiry_and_waits_for_online_after_authorization() {
+    let mut g=Gateway::start("short-approved", "{}");
+    g.begin(2);
+    for _ in 0..5 {g.attempt_reply("200 OK",r#"{"status":"authorized"}"#);}
+    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"),DURABLE).unwrap();
+    g.attempt_reply("200 OK",r#"{"status":"claimed"}"#);
+    assert!(g.finish(0).contains("ONLINE"));
+}
+
+#[test]
+fn transport_refusal_is_reported_during_poll_and_owner_cancel() {
+    let mut g=Gateway::start("poll-redirect", "{}");
+    g.begin(600);
+    g.attempt_reply("409 Conflict",r#"{"error":{"code":"pair_initiation_transport","message":"Pairing transport refused."}}"#);
+    let out=g.finish(1);assert!(out.contains("transport refused"));assert!(!out.contains("ONLINE"));
+    let mut g=Gateway::command("cancel-redirect", "{}", &["--cancel"]);
+    g.respond("POST /v1/cloud/pair-cancel","409 Conflict",r#"{"error":{"code":"pair_initiation_transport","message":"Pairing transport refused."}}"#);
+    let out=g.finish(1);assert!(out.contains("transport refused"));assert!(!out.contains("pairing cancelled"));
 }
