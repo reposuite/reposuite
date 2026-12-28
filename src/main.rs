@@ -518,8 +518,15 @@ fn resume_pairing(p: &Paths, claimed: bool) {
     std::process::exit(wait_paired_online(p));
 }
 
-#[derive(Default, Debug, PartialEq)]
-struct PairOptions { label: Option<String>, key: Option<String> }
+#[derive(Default, PartialEq)]
+struct PairOptions { label: Option<String>, key: Option<String>, initiate: Option<String> }
+
+impl std::fmt::Debug for PairOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairOptions").field("label", &self.label).field("key", &self.key)
+            .field("initiate", &self.initiate.as_ref().map(|_| "[redacted]")).finish()
+    }
+}
 
 fn parse_pair_options(args: &[&str]) -> Result<PairOptions, String> {
     let mut opts = PairOptions::default();
@@ -528,6 +535,12 @@ fn parse_pair_options(args: &[&str]) -> Result<PairOptions, String> {
         let flag = args[i];
         let value = args.get(i + 1).ok_or_else(|| format!("{flag} requires a value"))?.trim();
         match flag {
+            "--initiate" if opts.initiate.is_none() => {
+                if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                    return Err("invalid initiation token".into());
+                }
+                opts.initiate = Some(value.to_owned());
+            }
             "--label" if opts.label.is_none() => {
                 if value.is_empty() || value.len() > 32 || value.chars().any(char::is_control) {
                     return Err("label must be printable and at most 32 bytes".into());
@@ -561,6 +574,7 @@ fn cloud_pair_begin(p: &Paths, opts: &PairOptions) -> Result<serde_json::Value, 
     let mut body = serde_json::Map::new();
     if let Some(label) = &opts.label { body.insert("suggested_label".into(), label.clone().into()); }
     if let Some(key) = &opts.key { body.insert("suggested_key".into(), key.clone().into()); }
+    if let Some(token) = &opts.initiate { body.insert("initiation_token".into(), token.clone().into()); }
     let payload = serde_json::Value::Object(body).to_string();
     pair_post(p, "/v1/cloud/pair-begin", &payload)
 }
@@ -689,7 +703,7 @@ extern "C" fn interrupt_pair(_: libc::c_int) {
 fn cmd_pair(p: &Paths, opts: &PairOptions) {
     resume_pairing(p, false);
     // Browser device-authorization flow (ADR-PAIR-001): the gateway daemon
-    // owns the device_secret — it is never in argv/env/history here.
+    // owns the device_secret. The app initiation token is provided in argv.
     // Only set a flag in the signal handler. Cancel over the socket in normal code.
     let previous = unsafe { libc::signal(libc::SIGINT, interrupt_pair as *const () as libc::sighandler_t) };
     if previous == libc::SIG_ERR { die("cannot install pairing interrupt handler"); }
@@ -697,20 +711,27 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         Ok(v) => v,
         Err(e) => die(&format!("cannot start browser pairing: {e}")),
     };
-    let (url, code, expiry) = pair_instructions(&begin, &cloud_endpoint(p)).unwrap_or_else(|msg| {
-        abort_pairing(p, msg)
-    });
-    println!("reposuite: open {url}");
-    println!("reposuite: enter the required code {code} on the pairing page");
-    match expiry {
-        Some(seconds) => println!("reposuite: expires in {seconds} seconds"),
-        None => println!("reposuite: expiry unavailable from gateway"),
-    }
+    let expiry = if opts.initiate.is_some() {
+        let expiry = begin.get("expires_in").and_then(|v| v.as_u64()).filter(|v| *v > 0)
+            .unwrap_or_else(|| abort_pairing(p, "incomplete server response: missing expires_in"));
+        println!("reposuite: approve the new pairing request in the App (Ctrl-C to abort)...");
+        Some(expiry)
+    } else {
+        let (url, code, expiry) = pair_instructions(&begin, &cloud_endpoint(p)).unwrap_or_else(|msg| {
+            abort_pairing(p, msg)
+        });
+        println!("reposuite: open {url}");
+        println!("reposuite: enter the required code {code} on the pairing page");
+        match expiry {
+            Some(seconds) => println!("reposuite: expires in {seconds} seconds"),
+            None => println!("reposuite: expiry unavailable from gateway"),
+        }
+        if !PAIR_INTERRUPTED.load(Ordering::Relaxed) { open_browser(url); }
+        println!("reposuite: approve in the browser to finish pairing (Ctrl-C to abort)...");
+        expiry
+    };
     let start = Instant::now();
-    // Keep the existing ten-minute local timeout when the daemon omits expires_in.
     let timeout = Duration::from_secs(expiry.unwrap_or(600));
-    if !PAIR_INTERRUPTED.load(Ordering::Relaxed) { open_browser(url); }
-    println!("reposuite: approve in the browser to finish pairing (Ctrl-C to abort)...");
     loop {
         let last_poll = Instant::now();
         loop {
@@ -1058,7 +1079,7 @@ fn main() {
         ["migrate"] => { mkdir700(&p.root); migrate_legacy(&p); }
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
-        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  pair --cancel    cancel pending pairing for recovery\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing for recovery\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
     }
 }
 
@@ -1099,9 +1120,19 @@ mod pair_tests {
     fn suggestions_and_legacy_pair() {
         assert_eq!(parse_pair_options(&[]).unwrap(), PairOptions::default());
         assert_eq!(parse_pair_options(&["--label", "Work Linux"]).unwrap(),
-            PairOptions { label: Some("Work Linux".into()), key: Some("WORK".into()) });
+            PairOptions { label: Some("Work Linux".into()), key: Some("WORK".into()), initiate: None });
         assert_eq!(parse_pair_options(&["--key", "wrk", "--label", "Work Linux"]).unwrap(),
-            PairOptions { label: Some("Work Linux".into()), key: Some("WRK".into()) });
+            PairOptions { label: Some("Work Linux".into()), key: Some("WRK".into()), initiate: None });
+    }
+
+    #[test]
+    fn initiation_token_option_is_private() {
+        let token = "a".repeat(64);
+        let opts = parse_pair_options(&["--initiate", &token]).unwrap();
+        assert_eq!(opts.initiate.as_deref(), Some(token.as_str()));
+        assert!(!format!("{opts:?}").contains(&token));
+        assert!(parse_pair_options(&["--initiate", "bad"]).is_err());
+        assert!(parse_pair_options(&["--initiate", &token, "--initiate", &token]).is_err());
     }
 
     #[test]
