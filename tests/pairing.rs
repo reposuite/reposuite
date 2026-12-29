@@ -22,7 +22,7 @@ impl Gateway {
         let dir = root.join("reposuite");
         fs::create_dir_all(dir.join("gateway/cloud")).unwrap();
         fs::write(dir.join("gateway/cloud/gateway.json"), state).unwrap();
-        if name == "bad-saved-cancel" { fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), b"not-json").unwrap(); }
+        if name == "bad-saved-cancel" || name == "bad-saved-reset" { fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), b"not-json").unwrap(); }
         if name == "cancel-wrong-endpoint" {
             fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), r#"{"pair_id":"id","pair_secret":"fixture-secret","initiation_id":null,"pair_server":"wss://original.invalid/gateway","deadline_unix":4102444800}"#).unwrap();
         } else if serde_json::from_str::<serde_json::Value>(state).ok().is_some_and(|v| v["pair_id"].is_string() && v["pair_secret"].is_string()) {
@@ -98,6 +98,10 @@ impl Gateway {
                     name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
                 }).unwrap();
                 if request.len() >= end + 4 + len {
+                    if route == "POST /v1/cloud/pair-reset" {
+                        let payload: serde_json::Value = serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
+                        assert_eq!(payload, serde_json::json!({}));
+                    }
                     if let Some(invite) = invite {
                         let payload: serde_json::Value = serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
                         assert_eq!(payload["invite"], invite);
@@ -615,11 +619,11 @@ fn doctor_withholds_sensitive_cloud_error() {
 }
 
 #[test]
-fn reset_sends_attempt_and_removes_receipt_only_after_confirmation() {
+fn reset_abandons_current_attempt_and_removes_receipt_only_after_confirmation() {
     let state = r#"{"pair_id":"id","pair_secret":"fixture-secret","pair_server":"wss://original.invalid/gateway","pending_invite":"inv_old.secret","hello_started":true}"#;
     let mut g = Gateway::command("reset-uncertain", state, &["--reset"]);
     let receipt = g.0.join("reposuite/gateway/cloud/cli-pair-attempt.json");
-    g.attempt_response("POST /v1/cloud/pair-reset", "200 OK", r#"{"ok":true}"#);
+    g.respond("POST /v1/cloud/pair-reset", "200 OK", r#"{"ok":true}"#);
     assert!(g.finish(0).contains("old Control registration may still exist"));
     assert!(!receipt.exists());
     let mut g = Gateway::command("reset-fails", state, &["--reset"]);
@@ -627,4 +631,9 @@ fn reset_sends_attempt_and_removes_receipt_only_after_confirmation() {
     g.conflict("POST /v1/cloud/pair-reset", "pair_connecting");
     assert!(g.finish(1).contains("cannot reset pairing"));
     assert!(receipt.exists());
+    let mut g = Gateway::command("bad-saved-reset", "{}", &["--reset"]);
+    let receipt = g.0.join("reposuite/gateway/cloud/cli-pair-attempt.json");
+    g.reply("POST /v1/cloud/pair-reset", r#"{"ok":true}"#);
+    assert_eq!(g.finish(0).contains("old Control registration may still exist"), true);
+    assert!(!receipt.exists());
 }

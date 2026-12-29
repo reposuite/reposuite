@@ -6,7 +6,12 @@ first try `reposuite pair --cancel`. If cancellation cannot be confirmed, run
 `reposuite pair --invite`. No files need to be deleted. The gateway service
 must be running. If it is still processing hello or saving its result, wait
 and retry; reset refuses to race that operation and never removes a durable
-credential. A stale saved attempt is rejected if another attempt is active.
+credential. Reset abandons the gateway's current pending attempt and the CLI's
+saved receipt, even if they disagree or the receipt is malformed. It can
+therefore abandon a different pending attempt started by another local client.
+Stop other pairing clients before resetting. Ordinary cancellation remains
+attempt-specific and refuses a stale receipt. If reset reports an error, do
+not start another pairing; resolve the error and retry reset.
 
 Reset abandons the local attempt only. It does not prove whether the old
 registration committed, cancel it on Control, or recover a lost credential.

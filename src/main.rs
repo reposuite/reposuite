@@ -625,6 +625,18 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
 
 fn cancel_saved_attempt(p: &Paths, reset: bool) -> Result<(), String> {
     let _lock = attempt_lock(p).map_err(|_| "cannot lock pairing attempt")?;
+    if reset {
+        // Reset is an explicit owner request to abandon whichever attempt is
+        // current, even if the receipt is stale or cannot be parsed. Keep the
+        // receipt until the gateway confirms its durable reset.
+        cloud_pair_reset(p, None)?;
+        match fs::remove_file(attempt_path(p)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("cannot remove saved pairing attempt; retry reset before pairing".into()),
+        }
+        return Ok(());
+    }
     let saved = match fs::read(attempt_path(p)) {
         Ok(b) => Some(serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| "saved pairing attempt is invalid")?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -632,7 +644,7 @@ fn cancel_saved_attempt(p: &Paths, reset: bool) -> Result<(), String> {
     };
     let id = saved.as_ref().and_then(|v| v["pair_id"].as_str());
     if saved.is_some() && id.is_none_or(str::is_empty) { return Err("saved pairing attempt is invalid".into()); }
-    if reset { cloud_pair_reset(p, id)?; } else { cloud_pair_cancel(p, id)?; }
+    cloud_pair_cancel(p, id)?;
     if id.is_some() { fs::remove_file(attempt_path(p)).map_err(|_| "cannot remove saved pairing attempt")?; }
     Ok(())
 }
