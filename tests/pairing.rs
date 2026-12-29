@@ -18,6 +18,10 @@ impl Gateway {
         let dir = root.join("reposuite");
         fs::create_dir_all(dir.join("gateway/cloud")).unwrap();
         fs::write(dir.join("gateway/cloud/gateway.json"), state).unwrap();
+        if name == "bad-saved-cancel" { fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), b"not-json").unwrap(); }
+        if serde_json::from_str::<serde_json::Value>(state).ok().is_some_and(|v| v["pair_id"].is_string() && v["pair_secret"].is_string()) {
+            fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), state).unwrap();
+        }
         fs::write(
             dir.join("gateway.env"),
             "REPOSUITE_CLOUD_WSS=wss://test.invalid/gateway\n",
@@ -53,6 +57,14 @@ impl Gateway {
     }
 
     fn respond(&self, route: &str, status: &str, body: &str) {
+        if route == "POST /v1/cloud/pair-begin" && status == "200 OK" {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+                if let Some(id) = value["pair_id"].as_str() {
+                    let state = serde_json::json!({"pair_id":id,"pair_secret":"fixture-secret","pair_server":"wss://test.invalid/gateway"});
+                    fs::write(self.0.join("reposuite/gateway/cloud/gateway.json"), state.to_string()).unwrap();
+                }
+            }
+        }
         let start = Instant::now();
         let mut conn = loop {
             if let Ok((conn, _)) = self.1.accept() {
@@ -102,6 +114,7 @@ impl Gateway {
             }
         }
         let body = r#"{"pair_id":"id","expires_in":600}"#;
+        fs::write(self.0.join("reposuite/gateway/cloud/gateway.json"), r#"{"pair_id":"id","pair_secret":"fixture-secret","initiation_id":"pi_test","pair_server":"wss://test.invalid/gateway"}"#).unwrap();
         write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
     }
 
@@ -172,6 +185,13 @@ fn initiation_waits_for_approval_and_completes() {
     let mut g = Gateway::command("initiated", "{}", &["--initiate", &token]);
     g.begin_initiated(&token);
     g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    use std::os::unix::fs::PermissionsExt;
+    let path = g.0.join("reposuite/gateway/cloud/cli-pair-attempt.json");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["initiation_id"], "pi_test");
+    assert_eq!(saved["pair_secret"], "fixture-secret");
+    assert!(saved["deadline_unix"].as_u64().unwrap() > 0);
     g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
     fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
     g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
@@ -239,6 +259,43 @@ fn restart_checks_connectivity_for_durable_credentials() {
 }
 
 #[test]
+fn resume_is_scoped_to_saved_attempt() {
+    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway","gateway":"GW","credential":"credential"}"#;
+    let mut g = Gateway::start("resume-scoped", state);
+    g.attempt_reply("409 Conflict", r#"{"error":{"code":"pair_attempt_stale","message":"stale"}}"#);
+    let out = g.finish(1);
+    assert!(out.contains("stale") && !out.contains("ONLINE") && !out.contains("private"));
+    let mut g = Gateway::start("resume-own", state);
+    g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    assert!(g.finish(0).contains("ONLINE"));
+}
+
+#[test]
+fn resumed_pending_attempt_respects_saved_deadline() {
+    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway","deadline_unix":0}"#;
+    let mut g = Gateway::start("resume-expired", state);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    assert!(g.finish(1).contains("expired"));
+}
+
+#[test]
+fn cli_restart_resumes_its_durable_attempt() {
+    let mut g = Gateway::start("cli-restart-own", "{}");
+    g.begin(600);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    g.2.kill().unwrap();
+    g.2.wait().unwrap();
+    g.2 = Command::new(env!("CARGO_BIN_EXE_reposuite")).arg("pair")
+        .env_clear().env("HOME", &g.0).env("PATH", &g.0)
+        .env("XDG_RUNTIME_DIR", &g.0).env("XDG_DATA_HOME", &g.0)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
+    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
+    g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    assert!(g.finish(0).contains("ONLINE"));
+}
+
+#[test]
 fn test_gateway_rejects_production_link_without_displaying_it() {
     let mut g = Gateway::start("origin", "{}");
     g.reply("POST /v1/cloud/pair-begin", r#"{"pair_id":"id","verification_url_complete":"https://app.reposuite.com/pair?r=id","user_code":"ABC","expires_in":600}"#);
@@ -270,6 +327,12 @@ fn manual_cancel_bypasses_resume_and_requires_confirmation() {
     let mut g = Gateway::command("unconfirmed", "{}", &["--cancel"]);
     g.reply("POST /v1/cloud/pair-cancel", "{}");
     assert!(g.finish(1).contains("did not confirm"));
+}
+
+#[test]
+fn malformed_saved_attempt_never_cancels_unscoped() {
+    let mut g = Gateway::command("bad-saved-cancel", "{}", &["--cancel"]);
+    assert!(g.finish(1).contains("saved pairing attempt is invalid"));
 }
 
 #[test]

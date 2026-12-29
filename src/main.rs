@@ -8,10 +8,11 @@ use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
@@ -508,7 +509,79 @@ fn binding(p: &Paths) -> Binding {
     }
 }
 
+fn attempt_path(p: &Paths) -> PathBuf { p.gateway.join("cloud/cli-pair-attempt.json") }
+
+fn attempt_lock(p: &Paths) -> std::io::Result<fs::File> {
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(p.gateway.join("cloud/cli-pair-attempt.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(lock)
+}
+
+fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()> {
+    let _lock = attempt_lock(p)?;
+    let raw = fs::read(p.gateway.join("cloud/gateway.json"))?;
+    let state: serde_json::Value = serde_json::from_slice(&raw)?;
+    if state["pair_id"] != id || state["pair_secret"].as_str().unwrap_or("").is_empty()
+        || state["pair_server"] != cloud_endpoint(p) {
+        return Err(std::io::Error::other("pairing attempt state is not durable"));
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_secs();
+    let raw = serde_json::to_vec(&serde_json::json!({"pair_id":state["pair_id"], "pair_secret":state["pair_secret"], "initiation_id":state["initiation_id"], "pair_server":state["pair_server"], "deadline_unix":now.saturating_add(expires_in)}))?;
+    let path = attempt_path(p);
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| { file.write_all(&raw)?; file.sync_all()?; fs::rename(&tmp, &path)?;
+        fs::File::open(path.parent().unwrap())?.sync_all() })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+
+fn cancel_saved_attempt(p: &Paths) -> Result<(), String> {
+    let _lock = attempt_lock(p).map_err(|_| "cannot lock pairing attempt")?;
+    let saved = match fs::read(attempt_path(p)) {
+        Ok(b) => Some(serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| "saved pairing attempt is invalid")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("cannot read saved pairing attempt".into()),
+    };
+    let id = saved.as_ref().and_then(|v| v["pair_id"].as_str());
+    if saved.is_some() && id.is_none_or(str::is_empty) { return Err("saved pairing attempt is invalid".into()); }
+    cloud_pair_cancel(p, id)?;
+    if id.is_some() { fs::remove_file(attempt_path(p)).map_err(|_| "cannot remove saved pairing attempt")?; }
+    Ok(())
+}
+
 fn resume_pairing(p: &Paths, claimed: bool) {
+    let path = attempt_path(p);
+    if path.exists() {
+        let state: serde_json::Value = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| die("saved pairing attempt is invalid"));
+        let id = state["pair_id"].as_str().filter(|s| !s.is_empty()).unwrap_or_else(|| die("saved pairing attempt is invalid"));
+        if state["pair_secret"].as_str().unwrap_or("").is_empty() || state["pair_server"] != cloud_endpoint(p) {
+            die("saved pairing attempt is invalid");
+        }
+        println!("reposuite: saved invite found — checking the original pairing attempt");
+        let start = Instant::now();
+        let deadline = state["deadline_unix"].as_u64();
+        let mut authorized_at: Option<Instant> = None;
+        loop {
+            if let Some(s) = cloud_pair_status(p, Some(id)).unwrap_or_else(|e| die(&e)) {
+                match s["status"].as_str().unwrap_or("") {
+                    "claimed" if binding(p) == Binding::Durable => { ok("cloud ONLINE (authenticated WSS)"); std::process::exit(0); }
+                    "authorized" => { authorized_at.get_or_insert_with(Instant::now); }
+                    "expired" | "denied" | "cancelled" => die("saved pairing attempt is no longer active"),
+                    _ => {}
+                }
+            }
+            if start.elapsed() >= Duration::from_secs(600) || authorized_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
+                die("saved pairing attempt is still pending — check Control");
+            }
+            if authorized_at.is_none() && deadline.is_some_and(|d| SystemTime::now().duration_since(UNIX_EPOCH).map_or(true, |t| t.as_secs() >= d)) {
+                die("saved pairing attempt expired — check Control");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
     match binding(p) {
         Binding::Missing if claimed => die("pairing recovery required: invite already claimed but no local invite or credentials found. Check registration in Control, then run 'reposuite pair --cancel' before retrying"),
         Binding::Missing => return,
@@ -718,6 +791,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         Err(e) => die(&format!("cannot start browser pairing: {e}")),
     };
     let attempt = Some(begin.get("pair_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or_else(|| die("incomplete server response: missing pair_id")));
+    if save_pair_attempt(p, attempt.unwrap(), begin["expires_in"].as_u64().unwrap_or(600)).is_err() { abort_pairing(p, "cannot save pairing attempt", attempt); }
     let expiry = if opts.initiate.is_some() {
         let expiry = begin.get("expires_in").and_then(|v| v.as_u64()).filter(|v| *v > 0)
             .unwrap_or_else(|| abort_pairing(p, "incomplete server response: missing expires_in", attempt));
@@ -1067,7 +1141,7 @@ fn main() {
         ["supervise"] => supervisor::run(&p).unwrap_or_else(|e| die(&e.to_string())),
         ["setup"] => cmd_setup(&p, false),
         ["setup", "--quiet" | "-q"] => cmd_setup(&p, true),
-        ["pair", "--cancel"] => match cloud_pair_cancel(&p, None) {
+        ["pair", "--cancel"] => match cancel_saved_attempt(&p) {
             Ok(()) => ok("pairing cancelled"),
             Err(e) => die(&format!("cannot cancel pairing: {e}")),
         },
