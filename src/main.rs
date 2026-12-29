@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod swap_windows;
+#[cfg(windows)]
 mod service_windows;
 #[cfg(windows)]
 use windows::UnixStream;
@@ -298,10 +300,34 @@ fn running_sessions(p: &Paths) -> i64 {
 }
 
 // Rename into place so repeating setup can replace a running executable.
+#[cfg(unix)]
 fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
     let tmp = bin.join(format!(".{name}.{}", std::process::id()));
     fs::copy(src, &tmp)?;
     fs::rename(tmp, bin.join(name))
+}
+
+#[cfg(windows)]
+fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
+    let dest = bin.join(name);
+    swap_windows::recover(&dest)?;
+    swap_windows::cleanup(&dest);
+    for n in 0..1000 {
+        let base = format!(".{name}.{}.{n}", std::process::id());
+        let tmp = bin.join(format!("{base}.new"));
+        let backup = bin.join(format!("{base}.old"));
+        if backup.try_exists()? { continue; }
+        let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        std::io::copy(&mut fs::File::open(src)?, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        return swap_windows::replace(&dest, &tmp, &backup);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "cannot allocate staging file"))
 }
 
 fn write_unit(p: &Paths, bin: &Path, mode: &str) -> std::io::Result<()> {

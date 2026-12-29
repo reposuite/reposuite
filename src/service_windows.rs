@@ -47,7 +47,7 @@ fn user_sid() -> io::Result<String> {
         result
     }
 }
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     let mut sd = std::ptr::null_mut();
     let sid = user_sid()?;
     let sddl_string = format!("O:{sid}D:P(A;;FA;;;{sid})");
