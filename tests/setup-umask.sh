@@ -35,4 +35,12 @@ done
     [[ $(stat -c %a "$dir") == 700 ]] || { echo "wrong mode: $dir" >&2; exit 1; }
   done < <(find "$root" -type d -print0)
 )
+mkdir -p "$tmp/unsafe/data" "$tmp/otherhome"
+chmod 775 "$tmp/unsafe"
+if HOME="$tmp/otherhome" XDG_DATA_HOME="$tmp/unsafe/data" PATH="$tmp/bin:$PATH" REPOSUITE_BIN="$tmp/pkg" "$cli" setup --quiet > "$tmp/error" 2>&1; then
+  echo 'expected unsafe ancestor rejection' >&2; exit 1
+fi
+grep -F "$tmp/unsafe" "$tmp/error" >/dev/null
+grep -F '0775' "$tmp/error" >/dev/null
+grep -F "chmod go-w '$tmp/unsafe'" "$tmp/error" >/dev/null
 echo 'setup umask 002 staging: ok (service startup injected)'

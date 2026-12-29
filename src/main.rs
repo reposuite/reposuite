@@ -6,7 +6,7 @@
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,10 +48,23 @@ fn mkdir700(p: &Path) {
         if let Some(parent) = p.parent() {
             if !parent.exists() { mkdir700(parent); }
         }
-        fs::create_dir(p).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", p.display())));
+        fs::DirBuilder::new().mode(0o700).create(p)
+            .unwrap_or_else(|e| die(&format!("cannot create {}: {e}", p.display())));
     }
     fs::set_permissions(p, fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| die(&format!("cannot chmod 700 {}: {e}", p.display())));
+}
+// Match the gateway's ancestor policy before starting the service, so setup
+// can report the offending directory while it still has the user's terminal.
+fn check_ancestors(path: &Path) {
+    for dir in path.ancestors().skip(1) {
+        let m = fs::metadata(dir).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", dir.display())));
+        let mode = m.mode() & 0o7777;
+        if mode & 0o022 != 0 && !(m.uid() == 0 && mode & 0o1000 != 0) {
+            let quoted = format!("'{}'", dir.display().to_string().replace('\'', "'\\''"));
+            die(&format!("{} has mode {mode:04o} and is group/world writable; fix with: chmod go-w {quoted}", dir.display()));
+        }
+    }
 }
 fn have(cmd: &str) -> bool {
     env::var("PATH").map(|p| p.split(':').any(|d| Path::new(d).join(cmd).exists())).unwrap_or(false)
@@ -242,6 +255,7 @@ WantedBy=default.target
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
         Err(e) => return Err(e),
     };
+    config.set_permissions(fs::Permissions::from_mode(0o600))?;
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
@@ -366,7 +380,7 @@ fn health_wait(p: &Paths, inject: bool) -> bool {
         if std::time::Instant::now() >= deadline { break missing; }
         std::thread::sleep(Duration::from_millis(500));
     };
-    eprintln!("reposuite: health check timed out waiting for {last}");
+    eprintln!("reposuite: health check timed out waiting for {last}; inspect service errors with: journalctl --user -u reposuited.service -n 50 --no-pager");
     false
 }
 enum Activation { Setup, Update, Rollback }
@@ -527,6 +541,8 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     mkdir700(&p.gateway.join("store"));   // SQLite store root (strict whitelist)
     mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
     if let Some(parent) = p.socket.parent() { mkdir700(parent); }
+    check_ancestors(&p.gateway.join("store"));
+    check_ancestors(p.socket.parent().unwrap());
     apply_runtime(p, VERSION, &vdir, Activation::Setup);
     if quiet { return; }
     ok(&format!("setup complete (v{VERSION})"));
