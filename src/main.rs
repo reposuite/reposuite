@@ -719,6 +719,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     }
     stage(&exe, &vdir, "reposuite.exe").unwrap_or_else(|e| die(&format!("copy reposuite.exe: {e}")));
     for dir in [&p.gateway, &p.gateway.join("store"), &p.gateway.join("cloud"), p.socket.parent().unwrap()] { mkdir700(dir); }
+    service_windows::write_config(p).unwrap_or_else(|e| die(&format!("cannot write gateway configuration: {e}")));
     let staged = vdir.join("reposuite.exe");
     service_windows::install(&staged).unwrap_or_else(|e| die(&format!("cannot install service: {e}")));
     let fail = |reason: &str| -> ! {

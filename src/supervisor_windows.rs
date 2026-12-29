@@ -77,6 +77,7 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
     });
     workers[0].command.env("REPOSUITE_RSR_HOME", &p.relay).env("REPOSUITE_GATEWAY_STATE", &p.gateway)
         .arg("--data-dir").arg(store).arg("--socket").arg(&p.socket);
+    if !private { super::service_windows::configure_gateway(&mut workers[0].command, p)?; }
     workers[1].command.env("REPOSUITE_HOME", &p.root).env_remove("REPOSUITE_CLOUD_WSS").env_remove("REPOSUITE_GATEWAY_LABEL");
     let inject = env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("supervisor");
     let result = 'monitor: loop {

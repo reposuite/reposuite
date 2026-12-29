@@ -1,5 +1,5 @@
 use std::{env, fs, io::{self, Write}, os::windows::{ffi::OsStrExt, io::FromRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
-use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree, GENERIC_WRITE}, Security::{Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW}, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, SECURITY_ATTRIBUTES}, Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ}, System::{Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken}, WindowsProgramming::GetUserNameW}};
+use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree, GENERIC_WRITE}, Security::{Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW}, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, SECURITY_ATTRIBUTES}, Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ}, System::{Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken}, WindowsProgramming::GetUserNameW}};
 use super::{Paths, windows};
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() }
@@ -47,32 +47,69 @@ fn user_sid() -> io::Result<String> {
         result
     }
 }
-fn private_xml(contents: &str) -> io::Result<Temp> {
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
     let mut sd = std::ptr::null_mut();
     let sid = user_sid()?;
     let sddl_string = format!("O:{sid}D:P(A;;FA;;;{sid})");
     let sddl = wide(std::ffi::OsStr::new(&sddl_string));
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 { return Err(io::Error::last_os_error()); }
     let attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-    let result = (|| {
-        for n in 0..100 {
-            let path = env::temp_dir().join(format!("reposuite-task-{}-{n}.xml", std::process::id()));
-            let handle = unsafe { CreateFileW(wide(path.as_os_str()).as_ptr(), GENERIC_WRITE, FILE_SHARE_READ, &attrs, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, std::ptr::null_mut()) };
-            if handle == INVALID_HANDLE_VALUE {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::AlreadyExists { continue; }
-                return Err(e);
-            }
+    let handle = unsafe { CreateFileW(wide(path.as_os_str()).as_ptr(), GENERIC_WRITE, FILE_SHARE_READ, &attrs, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) };
+    let result = if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) }
+        else { Ok(unsafe { fs::File::from_raw_handle(handle) }) };
+    unsafe { LocalFree(sd); }
+    result
+}
+fn private_xml(contents: &str) -> io::Result<Temp> {
+    for n in 0..100 {
+        let path = env::temp_dir().join(format!("reposuite-task-{}-{n}.xml", std::process::id()));
+        match create_private_file(&path) {
+            Ok(mut file) => {
             let tmp = Temp(path);
-            let mut file = unsafe { fs::File::from_raw_handle(handle) };
             file.write_all(&[0xff, 0xfe])?;
             for unit in contents.encode_utf16() { file.write_all(&unit.to_le_bytes())?; }
             return Ok(tmp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create temporary task XML"))
-    })();
-    unsafe { LocalFree(sd); }
-    result
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create temporary task XML"))
+}
+pub fn write_config(p: &Paths) -> io::Result<()> {
+    windows::reject_symlink(&p.env_file)?;
+    if p.env_file.exists() { return Ok(()); }
+    let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
+        .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
+    let host = env::var("COMPUTERNAME").unwrap_or_default();
+    if wss.contains(['\r', '\n']) || host.contains(['\r', '\n']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid gateway configuration"));
+    }
+    let mut file = match create_private_file(&p.env_file) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = writeln!(file, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}") {
+        drop(file);
+        let _ = fs::remove_file(&p.env_file);
+        return Err(e);
+    }
+    Ok(())
+}
+pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
+    windows::reject_symlink(&p.env_file)?;
+    let config = match fs::read_to_string(&p.env_file) {
+        Ok(config) => config,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for line in config.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            if matches!(key, "REPOSUITE_CLOUD_WSS" | "REPOSUITE_GATEWAY_LABEL") { command.env(key, value); }
+        }
+    }
+    Ok(())
 }
 fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
     let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
@@ -142,6 +179,25 @@ mod tests {
         assert!(path.exists());
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn gateway_config_is_preserved_and_applied_only_to_gateway() {
+        let mut p = super::super::paths();
+        let dir = env::temp_dir().join(format!("reposuite-config-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        p.env_file = dir.join("gateway.env");
+        write_config(&p).unwrap();
+        fs::write(&p.env_file, "REPOSUITE_CLOUD_WSS=wss://example.invalid/gateway\nREPOSUITE_GATEWAY_LABEL=my host\nUNRELATED=ignored\n").unwrap();
+        write_config(&p).unwrap();
+        let mut command = Command::new("gateway.exe");
+        configure_gateway(&mut command, &p).unwrap();
+        let vars: Vec<_> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_string_lossy().into_owned())).collect();
+        assert!(vars.contains(&("REPOSUITE_CLOUD_WSS".into(), "wss://example.invalid/gateway".into())));
+        assert!(vars.contains(&("REPOSUITE_GATEWAY_LABEL".into(), "my host".into())));
+        assert!(!vars.iter().any(|(k, _)| k == "UNRELATED"));
+        fs::remove_file(&p.env_file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     // Explicit opt-in: this test registers the current user's actual task.
