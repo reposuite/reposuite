@@ -89,6 +89,17 @@ fn mkdir700(p: &Path) {
         .unwrap_or_else(|e| die(&format!("cannot chmod 700 {}: {e}", p.display())));
 }
 #[cfg(windows)]
+fn mkdir_gateway(p: &Path) {
+    if !p.exists() {
+        if let Some(parent) = p.parent() { mkdir700(parent); }
+        if let Err(e) = service_windows::create_gateway_directory(p) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists { die(&format!("cannot create {}: {e}", p.display())); }
+        }
+    }
+    windows::reject_symlink(p).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", p.display())));
+    if !fs::symlink_metadata(p).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false) { die("unsafe directory"); }
+}
+#[cfg(windows)]
 fn mkdir700(p: &Path) {
     if !p.exists() {
         if let Some(parent) = p.parent() {
@@ -125,8 +136,20 @@ fn check_ancestors(path: &Path) {
 }
 #[cfg(windows)]
 fn check_ancestors(_path: &Path) {}
+#[cfg(unix)]
 fn have(cmd: &str) -> bool {
     env::var("PATH").map(|p| p.split(':').any(|d| Path::new(d).join(cmd).exists())).unwrap_or(false)
+}
+#[cfg(windows)]
+fn have(cmd: &str) -> bool {
+    let Some(path) = env::var_os("PATH") else { return false };
+    let extensions = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    have_in_path(cmd, &path, &extensions)
+}
+#[cfg(windows)]
+fn have_in_path(cmd: &str, path: &std::ffi::OsStr, extensions: &str) -> bool {
+    env::split_paths(path).any(|dir| extensions.split(';').filter(|ext| !ext.is_empty())
+        .any(|ext| dir.join(format!("{cmd}{ext}")).is_file()))
 }
 fn systemd_ok() -> bool {
     cmd_ok("systemctl", &["--user", "daemon-reload"]) && cmd_ok("systemctl", &["--user", "list-units"])
@@ -749,7 +772,9 @@ fn cmd_setup(p: &Paths, quiet: bool) {
         stage(&bin.join(&file), &vdir, &file).unwrap_or_else(|e| die(&format!("copy {file}: {e}")));
     }
     stage(&exe, &vdir, "reposuite.exe").unwrap_or_else(|e| die(&format!("copy reposuite.exe: {e}")));
-    for dir in [&p.gateway, &p.gateway.join("store"), &p.gateway.join("cloud"), p.socket.parent().unwrap()] { mkdir700(dir); }
+    for dir in [&p.gateway, &p.gateway.join("cloud")] { mkdir700(dir); }
+    mkdir_gateway(&p.gateway.join("store"));
+    mkdir_gateway(p.socket.parent().unwrap());
     service_windows::write_config(p).unwrap_or_else(|e| die(&format!("cannot write gateway configuration: {e}")));
     apply_windows_runtime(p, VERSION, &vdir, false);
     if !quiet { ok(&format!("setup complete (v{VERSION})")); }
@@ -804,7 +829,7 @@ fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
         die(&format!("{reason} — previous runtime restored"));
     };
     if gated {
-        if create_private_dir(&check.root).is_err() { fail("cannot isolate readiness check"); }
+        if service_windows::create_gateway_directory(&check.root).is_err() { fail("cannot isolate readiness check"); }
         mkdir700(&check.gateway);
         mkdir700(&check.relay);
         if let Err(e) = service_windows::install_check(&exe, std::process::id()) { fail(&format!("cannot install readiness check: {e}")); }

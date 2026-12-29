@@ -61,9 +61,16 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     result
 }
 pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
+    create_directory(path, false)
+}
+pub(super) fn create_gateway_directory(path: &Path) -> io::Result<()> {
+    create_directory(path, true)
+}
+fn create_directory(path: &Path, system: bool) -> io::Result<()> {
     let mut sd = std::ptr::null_mut();
     let sid = user_sid()?;
-    let sddl = wide(std::ffi::OsStr::new(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})")));
+    let system_ace = if system { "(A;OICI;FA;;;SY)" } else { "" };
+    let sddl = wide(std::ffi::OsStr::new(&format!("O:{sid}D:P(A;OICI;FA;;;{sid}){system_ace}")));
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 { return Err(io::Error::last_os_error()); }
     let attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
     let result = if unsafe { windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attrs) } == 0 {
@@ -231,6 +238,29 @@ mod tests {
         assert!(path.exists());
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn gateway_directory_has_gateway_acl() {
+        let path = env::temp_dir().join(format!("reposuite-gateway-acl-{}", std::process::id()));
+        create_gateway_directory(&path).unwrap();
+        let acl = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "$a = Get-Acl -LiteralPath $env:REPOSUITE_TEST_ACL; $o = (New-Object System.Security.Principal.NTAccount($a.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value; $ids = @($a.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }); if ($o -ne $env:REPOSUITE_TEST_SID -or !$a.AreAccessRulesProtected -or $a.Access.Count -ne 2 -or $ids -notcontains $o -or $ids -notcontains 'S-1-5-18' -or @($a.Access | Where-Object { $_.IsInherited -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' -or $_.InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or $_.PropagationFlags -ne 'None' }).Count -ne 0) { exit 1 }"])
+            .env("REPOSUITE_TEST_ACL", &path).env("REPOSUITE_TEST_SID", user_sid().unwrap()).output().unwrap();
+        fs::remove_dir(&path).unwrap();
+        assert!(acl.status.success(), "{}", String::from_utf8_lossy(&acl.stderr));
+    }
+
+    #[test]
+    fn provider_lookup_uses_windows_path_and_extensions() {
+        let dir = env::temp_dir().join(format!("reposuite-provider-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("codex.cmd"), "").unwrap();
+        let path = env::join_paths([dir.join("missing"), dir.clone()]).unwrap();
+        assert!(super::super::have_in_path("codex", &path, ".EXE;.CMD"));
+        assert!(!super::super::have_in_path("codex", &path, ".EXE"));
+        assert!(!super::super::have_in_path("devin", &path, ".CMD"));
+        fs::remove_file(dir.join("codex.cmd")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

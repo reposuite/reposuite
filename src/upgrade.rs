@@ -277,7 +277,7 @@ impl Migration {
             let base = format!(".{name}.{}.{n}", std::process::id());
             let staged = parent.join(format!("{base}.new"));
             let failed = parent.join(format!("{base}.old"));
-            match create_private_dir(&staged) {
+            match service_windows::create_gateway_directory(&staged) {
                 Ok(()) if !failed.exists() => Some(Ok((staged, failed))),
                 Ok(()) => { let _ = fs::remove_dir(&staged); None },
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,

@@ -79,7 +79,7 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         if private {
             let system_root = env::var_os("SystemRoot");
-            command.env_clear().env("HOME", &p.root);
+            command.env_clear().env("HOME", &p.root).env("USERPROFILE", &p.root);
             if let Some(root) = system_root { command.env("SystemRoot", root); }
         }
         command.arg("serve");
