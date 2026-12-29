@@ -391,7 +391,7 @@ fn malformed_saved_attempt_never_cancels_unscoped() {
 fn manual_cancel_reports_distinct_conflicts() {
     for (code, guidance) in [
         ("pair_registration_consumed", "reconcile the registration"),
-        ("pair_check_control", "original Control"),
+        ("pair_check_control", "reposuite pair --reset"),
         ("pair_connecting", "reposuite status"),
         ("pair_rejected", "Start again"),
         ("pair_recovery_required", "Check registration in Control"),
@@ -612,4 +612,19 @@ fn doctor_withholds_sensitive_cloud_error() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
     assert!(String::from_utf8_lossy(&out.stdout).contains("details withheld"));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reset_sends_attempt_and_removes_receipt_only_after_confirmation() {
+    let state = r#"{"pair_id":"id","pair_secret":"fixture-secret","pair_server":"wss://original.invalid/gateway","pending_invite":"inv_old.secret","hello_started":true}"#;
+    let mut g = Gateway::command("reset-uncertain", state, &["--reset"]);
+    let receipt = g.0.join("reposuite/gateway/cloud/cli-pair-attempt.json");
+    g.attempt_response("POST /v1/cloud/pair-reset", "200 OK", r#"{"ok":true}"#);
+    assert!(g.finish(0).contains("old Control registration may still exist"));
+    assert!(!receipt.exists());
+    let mut g = Gateway::command("reset-fails", state, &["--reset"]);
+    let receipt = g.0.join("reposuite/gateway/cloud/cli-pair-attempt.json");
+    g.conflict("POST /v1/cloud/pair-reset", "pair_connecting");
+    assert!(g.finish(1).contains("cannot reset pairing"));
+    assert!(receipt.exists());
 }
