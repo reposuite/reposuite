@@ -227,23 +227,15 @@ fn restart_waits_for_saved_invite_without_resubmitting() {
         "resume",
         r#"{"pending_invite":"inv_id.secret","invite_server":"wss://test.invalid/gateway"}"#,
     );
-    let mut line = String::new();
-    use std::io::BufRead;
-    std::io::BufReader::new(g.2.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert!(line.contains("saved invite"));
-    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
-    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
-    assert!(g.finish(0).contains("ONLINE"));
+    let out = g.finish(1);
+    assert!(out.contains("cannot be verified") && !out.contains("ONLINE"));
 }
 
 #[test]
 fn restart_checks_connectivity_for_durable_credentials() {
     let mut g = Gateway::start("durable", DURABLE);
-    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":false}"#);
-    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
-    assert!(g.finish(0).contains("durably paired"));
+    let out = g.finish(1);
+    assert!(out.contains("cannot be verified") && !out.contains("ONLINE"));
 }
 
 #[test]

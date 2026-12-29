@@ -512,10 +512,8 @@ fn resume_pairing(p: &Paths, claimed: bool) {
     match binding(p) {
         Binding::Missing if claimed => die("pairing recovery required: invite already claimed but no local invite or credentials found. Check registration in Control, then run 'reposuite pair --cancel' before retrying"),
         Binding::Missing => return,
-        Binding::Pending => println!("reposuite: saved invite found — waiting for gateway hello"),
-        Binding::Durable => {}
+        Binding::Pending | Binding::Durable => die("pairing attempt cannot be verified after restart; check Control before proceeding"),
     }
-    std::process::exit(wait_paired_online(p));
 }
 
 #[derive(Default, PartialEq)]
@@ -741,7 +739,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
     };
     let start = Instant::now();
     let timeout = Duration::from_secs(expiry.unwrap_or(600));
-    let mut authorized = false;
+    let mut authorized_at: Option<Instant> = None;
     loop {
         if PAIR_INTERRUPTED.load(Ordering::Relaxed) { abort_pairing(p, "pairing interrupted", attempt); }
         let checked_after_deadline = start.elapsed() >= timeout;
@@ -753,7 +751,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
                     ok("cloud ONLINE (authenticated WSS)");
                     std::process::exit(0);
                 }
-                "approved" | "authorized" => authorized = true,
+                "approved" | "authorized" => { authorized_at.get_or_insert_with(Instant::now); },
                 "cancelled" => die("pairing cancelled"),
                 "denied" => die("pairing denied"),
                 "expired" => die("pairing request expired — run 'reposuite pair' again"),
@@ -762,13 +760,13 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
         }
         let elapsed = start.elapsed();
         if elapsed >= timeout {
-            if !authorized {
+            if authorized_at.is_none() {
                 if !checked_after_deadline { continue; }
                 abort_pairing(p, "pairing timed out", attempt);
             }
-            if elapsed >= timeout + Duration::from_secs(15) {
-                die("gateway hello is still pending — check 'reposuite status'");
-            }
+        }
+        if authorized_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(15)) {
+            die("gateway hello is still pending — check 'reposuite status'");
         }
         let remaining = timeout.saturating_sub(elapsed);
         let delay = if remaining.is_zero() { Duration::from_millis(500) } else { remaining.min(Duration::from_millis(500)) };
