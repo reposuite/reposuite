@@ -740,8 +740,8 @@ fn pair_error(status: u16, response: &serde_json::Value) -> String {
     let code = response["error"]["code"].as_str().unwrap_or("");
     let guidance = match code {
         "pair_recovery_required" => "Binding uncertain. Check registration in Control, then run 'reposuite pair --cancel' before retrying.",
-        "pair_registration_consumed" => "Control consumed the invite. Check and revoke the orphan registration in Control before pairing again.",
-        "pair_check_control" => "Check Control and revoke any orphan registration before pairing again.",
+        "pair_registration_consumed" => "Control consumed the invite. Restore the original gateway credentials or contact support to reconcile the registration.",
+        "pair_check_control" => "The registration outcome is uncertain. Reconnect the original Control and retry reconciliation.",
         "pair_rejected" => "Invite rejected. Start again with 'reposuite pair'.",
         "pair_connecting" => "Gateway offline or saving credentials. Check 'reposuite status' and retry later.",
         "pair_none" => "No pairing in progress.",

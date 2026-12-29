@@ -23,7 +23,9 @@ impl Gateway {
         fs::create_dir_all(dir.join("gateway/cloud")).unwrap();
         fs::write(dir.join("gateway/cloud/gateway.json"), state).unwrap();
         if name == "bad-saved-cancel" { fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), b"not-json").unwrap(); }
-        if serde_json::from_str::<serde_json::Value>(state).ok().is_some_and(|v| v["pair_id"].is_string() && v["pair_secret"].is_string()) {
+        if name == "cancel-wrong-endpoint" {
+            fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), r#"{"pair_id":"id","pair_secret":"fixture-secret","initiation_id":null,"pair_server":"wss://original.invalid/gateway","deadline_unix":4102444800}"#).unwrap();
+        } else if serde_json::from_str::<serde_json::Value>(state).ok().is_some_and(|v| v["pair_id"].is_string() && v["pair_secret"].is_string()) {
             fs::write(dir.join("gateway/cloud/cli-pair-attempt.json"), state).unwrap();
         }
         fs::write(
@@ -388,8 +390,8 @@ fn malformed_saved_attempt_never_cancels_unscoped() {
 #[test]
 fn manual_cancel_reports_distinct_conflicts() {
     for (code, guidance) in [
-        ("pair_registration_consumed", "revoke the orphan"),
-        ("pair_check_control", "revoke any orphan"),
+        ("pair_registration_consumed", "reconcile the registration"),
+        ("pair_check_control", "original Control"),
         ("pair_connecting", "reposuite status"),
         ("pair_rejected", "Start again"),
         ("pair_recovery_required", "Check registration in Control"),
@@ -400,6 +402,34 @@ fn manual_cancel_reports_distinct_conflicts() {
         assert!(out.contains(code) && out.contains(guidance));
         assert!(!out.contains("pairing cancelled"));
     }
+}
+
+// The gateway owns cleanup; this fixture models its successful response.
+// Gateway tests cover the real synchronized state transition.
+#[test]
+fn cancel_wrong_endpoint_then_pair_again() {
+    let state = r#"{"pair_id":"id","pair_secret":"fixture-secret","pair_server":"wss://original.invalid/gateway","pair_expires_at":"2099-01-01T00:00:00Z","pending_invite":"inv_old.secret","invite_server":"wss://original.invalid/gateway","gateway":"","credential":"","epoch":0}"#;
+    let mut g = Gateway::command("cancel-wrong-endpoint", state, &["--cancel"]);
+    let cloud = g.0.join("reposuite/gateway/cloud");
+    // The fixture's receipt uses save_pair_attempt's schema, separate from gateway.json.
+    fs::write(cloud.join("gateway.json"), r#"{"gateway":"","credential":"","epoch":0}"#).unwrap();
+    g.attempt_response("POST /v1/cloud/pair-cancel", "200 OK", r#"{"ok":true}"#);
+    assert!(g.finish(0).contains("pairing cancelled"));
+    assert!(!cloud.join("cli-pair-attempt.json").exists());
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(cloud.join("gateway.json")).unwrap()).unwrap();
+    assert!(state["pending_invite"].as_str().unwrap_or("").is_empty());
+    assert!(state["pair_id"].as_str().unwrap_or("").is_empty());
+
+    g.2 = Command::new(env!("CARGO_BIN_EXE_reposuite"))
+        .args(["pair", "--invite", "inv_0123456789abcdef.secret"])
+        .env_clear().env("HOME", &g.0).env("PATH", &g.0)
+        .env("XDG_RUNTIME_DIR", &g.0).env("XDG_DATA_HOME", &g.0)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    g.respond_checked(GATEWAY_PAIR_INVITE_ROUTE, "200 OK", r#"{"status":"authorized"}"#, Some("inv_0123456789abcdef.secret"));
+    fs::write(cloud.join("gateway.json"), DURABLE).unwrap();
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
+    assert!(g.finish(0).contains("cloud ONLINE"));
 }
 
 #[test]
