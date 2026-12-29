@@ -195,6 +195,7 @@ fn initiation_waits_for_approval_and_completes() {
     g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
     fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
     g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
     let output = g.finish(0);
     assert!(output.contains("approve the new pairing request in the App"));
     assert!(output.contains("ONLINE"));
@@ -267,6 +268,7 @@ fn resume_is_scoped_to_saved_attempt() {
     assert!(out.contains("stale") && !out.contains("ONLINE") && !out.contains("private"));
     let mut g = Gateway::start("resume-own", state);
     g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
     assert!(g.finish(0).contains("ONLINE"));
 }
 
@@ -300,6 +302,7 @@ fn cli_restart_resumes_its_durable_attempt() {
     g.attempt_reply("200 OK", r#"{"status":"authorized"}"#);
     fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
     g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
     assert!(g.finish(0).contains("ONLINE"));
 }
 
@@ -422,6 +425,7 @@ fn short_lifetime_polls_before_expiry_and_waits_for_online_after_authorization()
     for _ in 0..5 {g.attempt_reply("200 OK",r#"{"status":"authorized"}"#);}
     fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"),DURABLE).unwrap();
     g.attempt_reply("200 OK",r#"{"status":"claimed"}"#);
+    g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
     assert!(g.finish(0).contains("ONLINE"));
 }
 
@@ -434,4 +438,40 @@ fn transport_refusal_is_reported_during_poll_and_owner_cancel() {
     let mut g=Gateway::command("cancel-redirect", "{}", &["--cancel"]);
     g.respond("POST /v1/cloud/pair-cancel","409 Conflict",r#"{"error":{"code":"pair_initiation_transport","message":"Pairing transport refused."}}"#);
     let out=g.finish(1);assert!(out.contains("transport refused"));assert!(!out.contains("pairing cancelled"));
+}
+
+#[test]
+fn initiation_rejects_saved_attempt_without_binding() {
+    let token = "a".repeat(64);
+    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway","deadline_unix":4102444800}"#;
+    let mut g = Gateway::command("init-saved", state, &["--initiate", &token]);
+    let output = g.finish(1);
+    assert!(output.contains("pairing in progress"));
+    assert!(!output.contains("ONLINE"));
+}
+
+#[test]
+fn initiation_does_not_echo_gateway_error() {
+    let token = "a".repeat(64);
+    let mut g = Gateway::command("init-error-echo", "{}", &["--initiate", &token]);
+    g.respond("POST /v1/cloud/pair-begin", "400 Bad Request", &serde_json::json!({"error":{"code": token, "message": token}}).to_string());
+    let output = g.finish(1);
+    assert!(!output.contains(&token));
+}
+
+#[test]
+fn claimed_attempt_reports_unconfirmed_connectivity() {
+    let token = "a".repeat(64);
+    let mut g = Gateway::command("claimed-offline", "{}", &["--initiate", &token]);
+    g.begin_initiated(&token);
+    g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
+    fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
+    g.attempt_reply("200 OK", r#"{"status":"claimed"}"#);
+    for _ in 0..20 {
+        g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":false}"#);
+    }
+    let output = g.finish(2);
+    assert!(output.contains("connectivity not yet confirmed"));
+    assert!(!output.contains("ONLINE"));
+    assert!(!output.contains(&token));
 }

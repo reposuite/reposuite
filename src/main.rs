@@ -645,7 +645,7 @@ fn resume_pairing(p: &Paths, claimed: bool) {
         loop {
             if let Some(s) = cloud_pair_status(p, Some(id)).unwrap_or_else(|e| die(&e)) {
                 match s["status"].as_str().unwrap_or("") {
-                    "claimed" if binding(p) == Binding::Durable => { ok("cloud ONLINE (authenticated WSS)"); std::process::exit(0); }
+                    "claimed" if binding(p) == Binding::Durable => std::process::exit(wait_paired_online(p)),
                     "authorized" => { authorized_at.get_or_insert_with(Instant::now); }
                     "expired" | "denied" | "cancelled" => die("saved pairing attempt is no longer active"),
                     _ => {}
@@ -738,7 +738,9 @@ fn pair_error(status: u16, response: &serde_json::Value) -> String {
         "pair_connecting" => "Gateway offline or saving credentials. Check 'reposuite status' and retry later.",
         "pair_none" => "No pairing in progress.",
         "pair_in_progress" => "Pairing already in progress. Finish it or run 'reposuite pair --cancel'.",
-        _ => return format!("gateway HTTP {status}: {}", response["error"]["message"].as_str().unwrap_or("pairing request failed")),
+        "pair_attempt_stale" => "Pairing attempt is no longer current; the saved attempt is stale.",
+        "pair_initiation_transport" => "Pairing transport refused.",
+        _ => return format!("gateway HTTP {status}: pairing request failed"),
     };
     format!("{code}: {guidance}")
 }
@@ -853,7 +855,12 @@ extern "C" fn interrupt_pair(_: libc::c_int) {
 
 fn cmd_pair(p: &Paths, opts: &PairOptions) {
     if opts.initiate.is_some() {
-        if binding(p) != Binding::Missing {
+        let saved_attempt = match fs::symlink_metadata(attempt_path(p)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => die("cannot inspect saved pairing attempt"),
+        };
+        if saved_attempt || binding(p) != Binding::Missing {
             die("cannot start initiation: gateway already paired or pairing in progress");
         }
     } else {
@@ -900,8 +907,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
                 "claimed" => {
                     if binding(p) != Binding::Durable { die("pairing recovery required: no durable credentials found"); }
                     unsafe { libc::signal(libc::SIGINT, previous); }
-                    ok("cloud ONLINE (authenticated WSS)");
-                    std::process::exit(0);
+                    std::process::exit(wait_paired_online(p));
                 }
                 "approved" | "authorized" => { authorized_at.get_or_insert_with(Instant::now); },
                 "cancelled" => die("pairing cancelled"),
