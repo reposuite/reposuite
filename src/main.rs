@@ -560,9 +560,9 @@ fn resume_pairing(p: &Paths, claimed: bool) {
         if state["pair_secret"].as_str().unwrap_or("").is_empty() || state["pair_server"] != cloud_endpoint(p) {
             die("saved pairing attempt is invalid");
         }
+        let deadline = state["deadline_unix"].as_u64().unwrap_or_else(|| die("saved pairing attempt is invalid"));
         println!("reposuite: saved invite found — checking the original pairing attempt");
         let start = Instant::now();
-        let deadline = state["deadline_unix"].as_u64();
         let mut authorized_at: Option<Instant> = None;
         loop {
             if let Some(s) = cloud_pair_status(p, Some(id)).unwrap_or_else(|e| die(&e)) {
@@ -576,7 +576,7 @@ fn resume_pairing(p: &Paths, claimed: bool) {
             if start.elapsed() >= Duration::from_secs(600) || authorized_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
                 die("saved pairing attempt is still pending — check Control");
             }
-            if authorized_at.is_none() && deadline.is_some_and(|d| SystemTime::now().duration_since(UNIX_EPOCH).map_or(true, |t| t.as_secs() >= d)) {
+            if authorized_at.is_none() && SystemTime::now().duration_since(UNIX_EPOCH).map_or(true, |t| t.as_secs() >= deadline) {
                 die("saved pairing attempt expired — check Control");
             }
             std::thread::sleep(Duration::from_millis(500));

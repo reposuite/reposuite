@@ -260,7 +260,7 @@ fn restart_checks_connectivity_for_durable_credentials() {
 
 #[test]
 fn resume_is_scoped_to_saved_attempt() {
-    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway","gateway":"GW","credential":"credential"}"#;
+    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway","deadline_unix":4102444800,"gateway":"GW","credential":"credential"}"#;
     let mut g = Gateway::start("resume-scoped", state);
     g.attempt_reply("409 Conflict", r#"{"error":{"code":"pair_attempt_stale","message":"stale"}}"#);
     let out = g.finish(1);
@@ -276,6 +276,14 @@ fn resumed_pending_attempt_respects_saved_deadline() {
     let mut g = Gateway::start("resume-expired", state);
     g.attempt_reply("200 OK", r#"{"status":"pending"}"#);
     assert!(g.finish(1).contains("expired"));
+}
+
+#[test]
+fn resume_rejects_receipt_without_deadline() {
+    let state = r#"{"pair_id":"id","pair_secret":"private","pair_server":"wss://test.invalid/gateway"}"#;
+    let mut g = Gateway::start("resume-no-deadline", state);
+    let out = g.finish(1);
+    assert!(out.contains("saved pairing attempt is invalid") && !out.contains("ONLINE"));
 }
 
 #[test]
