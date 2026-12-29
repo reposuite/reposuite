@@ -623,8 +623,20 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
     result
 }
 
-fn cancel_saved_attempt(p: &Paths) -> Result<(), String> {
+fn cancel_saved_attempt(p: &Paths, reset: bool) -> Result<(), String> {
     let _lock = attempt_lock(p).map_err(|_| "cannot lock pairing attempt")?;
+    if reset {
+        // Reset is an explicit owner request to abandon whichever attempt is
+        // current, even if the receipt is stale or cannot be parsed. Keep the
+        // receipt until the gateway confirms its durable reset.
+        cloud_pair_reset(p, None)?;
+        match fs::remove_file(attempt_path(p)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("cannot remove saved pairing attempt; retry reset before pairing".into()),
+        }
+        return Ok(());
+    }
     let saved = match fs::read(attempt_path(p)) {
         Ok(b) => Some(serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| "saved pairing attempt is invalid")?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -739,9 +751,9 @@ fn cloud_pair_begin(p: &Paths, opts: &PairOptions) -> Result<serde_json::Value, 
 fn pair_error(status: u16, response: &serde_json::Value) -> String {
     let code = response["error"]["code"].as_str().unwrap_or("");
     let guidance = match code {
-        "pair_recovery_required" => "Binding uncertain. Check registration in Control, then run 'reposuite pair --cancel' before retrying.",
+        "pair_recovery_required" => "Binding uncertain. Check registration in Control, then run 'reposuite pair --cancel'; if it cannot resolve the attempt, use 'reposuite pair --reset'.",
         "pair_registration_consumed" => "Control consumed the invite. Restore the original gateway credentials or contact support to reconcile the registration.",
-        "pair_check_control" => "The registration outcome is uncertain. Reconnect the original Control and retry reconciliation.",
+        "pair_check_control" => "The registration outcome is uncertain. Retry cancellation or run 'reposuite pair --reset' to abandon the local attempt.",
         "pair_rejected" => "Invite rejected. Start again with 'reposuite pair'.",
         "pair_connecting" => "Gateway offline or saving credentials. Check 'reposuite status' and retry later.",
         "pair_none" => "No pairing in progress.",
@@ -785,6 +797,13 @@ fn cloud_pair_cancel(p: &Paths, attempt: Option<&str>) -> Result<(), String> {
     let body = attempt.map(|id| serde_json::json!({"pair_id":id}).to_string()).unwrap_or_else(|| "{}".into());
     let response = pair_post(p, "/v1/cloud/pair-cancel", &body)?;
     if response["ok"] != true { return Err("gateway did not confirm cancellation".into()); }
+    Ok(())
+}
+
+fn cloud_pair_reset(p: &Paths, attempt: Option<&str>) -> Result<(), String> {
+    let body = attempt.map(|id| serde_json::json!({"pair_id":id}).to_string()).unwrap_or_else(|| "{}".into());
+    let response = pair_post(p, "/v1/cloud/pair-reset", &body)?;
+    if response["ok"] != true { return Err("gateway did not confirm reset".into()); }
     Ok(())
 }
 
@@ -1256,9 +1275,13 @@ fn main() {
         ["supervise"] => supervisor::run(&p, &p.gateway.join("store"), false).unwrap_or_else(|e| die(&e.to_string())),
         ["setup"] => cmd_setup(&p, false),
         ["setup", "--quiet" | "-q"] => cmd_setup(&p, true),
-        ["pair", "--cancel"] => match cancel_saved_attempt(&p) {
+        ["pair", "--cancel"] => match cancel_saved_attempt(&p, false) {
             Ok(()) => ok("pairing cancelled"),
             Err(e) => die(&format!("cannot cancel pairing: {e}")),
+        },
+        ["pair", "--reset"] => match cancel_saved_attempt(&p, true) {
+            Ok(()) => ok("local pairing attempt reset; the old Control registration may still exist"),
+            Err(e) => die(&format!("cannot reset pairing: {e}")),
         },
         ["pair", "--invite"] => cmd_pair_manual(&p, None),
         ["pair", "--invite", value] => cmd_pair_manual(&p, Some(value)),
@@ -1279,7 +1302,7 @@ fn main() {
         ["migrate"] => { mkdir700(&p.root); migrate_legacy(&p); }
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
-        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing\n  pair --invite [VALUE|-]  manual invite; - reads one line from stdin (avoids process arguments)\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing for recovery\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing\n  pair --invite [VALUE|-]  manual invite; - reads one line from stdin (avoids process arguments)\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing\n  pair --reset     abandon local pairing attempt if cancellation cannot be confirmed\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
     }
 }
 
