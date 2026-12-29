@@ -59,6 +59,16 @@ impl Worker {
     }
 }
 pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> {
+    if let Some(parent) = store.parent() {
+        if let Ok(parent) = parent.canonicalize() {
+            let store = parent.join("store");
+            if super::swap_windows::pending(&store)? {
+                let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).open(super::paths().root.join(".runtime.lock"))?;
+                super::windows::lock_file(&lock, true)?;
+                super::swap_windows::recover(&store)?;
+            }
+        }
+    }
     let _lock = super::service_windows::supervisor_lock(p)?;
     STOP.store(false, Ordering::Relaxed);
     if unsafe { SetConsoleCtrlHandler(Some(shutdown), 1) } == 0 { return Err(io::Error::last_os_error()); }

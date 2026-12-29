@@ -11,15 +11,15 @@ fn username() -> io::Result<String> {
 }
 fn name() -> io::Result<String> { Ok(format!("RepoSuite Supervisor ({})", username()?)) }
 fn escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
-fn xml(exe: &Path, account: &str) -> io::Result<String> {
+fn xml(exe: &Path, account: &str, arguments: &str) -> io::Result<String> {
     let exe = exe.to_str().ok_or_else(|| io::Error::other("executable path is not Unicode"))?;
     Ok(format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{account}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{account}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Hidden>true</Hidden><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>supervise</Arguments></Exec></Actions>
-</Task>"#, account=escape(account), exe=escape(exe)))
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
+</Task>"#, account=escape(account), exe=escape(exe), arguments=escape(arguments)))
 }
 struct Temp(PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
@@ -59,6 +59,52 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
         else { Ok(unsafe { fs::File::from_raw_handle(handle) }) };
     unsafe { LocalFree(sd); }
     result
+}
+pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
+    let mut sd = std::ptr::null_mut();
+    let sid = user_sid()?;
+    let sddl = wide(std::ffi::OsStr::new(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})")));
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 { return Err(io::Error::last_os_error()); }
+    let attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let result = if unsafe { windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attrs) } == 0 {
+        Err(io::Error::last_os_error())
+    } else { Ok(()) };
+    unsafe { LocalFree(sd); }
+    result
+}
+pub(super) fn check_private(file: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT}, ACL, ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, GetAce};
+    unsafe {
+        let mut owner = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = std::ptr::null_mut();
+        let status = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd);
+        if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+        let result = (|| {
+            if owner.is_null() || dacl.is_null() { return Err(io::Error::other("unsafe owner or DACL")); }
+            let mut sid = std::ptr::null_mut();
+            if ConvertSidToStringSidW(owner, &mut sid) == 0 { return Err(io::Error::last_os_error()); }
+            let mut n = 0;
+            while *sid.add(n) != 0 { n += 1; }
+            let actual = String::from_utf16(std::slice::from_raw_parts(sid, n)).map_err(io::Error::other);
+            LocalFree(sid.cast());
+            if actual? != user_sid()? { return Err(io::Error::other("unsafe owner or DACL")); }
+            for i in 0..u32::from((*dacl).AceCount) {
+                let mut ace = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut ace) == 0 { return Err(io::Error::last_os_error()); }
+                let ace = &*(ace as *const ACCESS_ALLOWED_ACE);
+                // Accept only ordinary allow entries for the owner; reject unfamiliar ACE types.
+                if ace.Header.AceType != 0 || windows_sys::Win32::Security::EqualSid((&ace.SidStart as *const u32).cast_mut().cast(), owner) == 0 {
+                    return Err(io::Error::other("unsafe owner or DACL"));
+                }
+            }
+            Ok(())
+        })();
+        LocalFree(sd);
+        result
+    }
 }
 fn private_xml(contents: &str) -> io::Result<Temp> {
     for n in 0..100 {
@@ -121,8 +167,14 @@ fn task(action: &str) -> io::Result<()> {
 }
 pub fn exists() -> bool { task("/Query").is_ok() }
 pub fn install(exe: &Path) -> io::Result<()> {
+    install_with_args(exe, "supervise")
+}
+pub fn install_check(exe: &Path, id: u32) -> io::Result<()> {
+    install_with_args(exe, &format!("supervise-check {id}"))
+}
+fn install_with_args(exe: &Path, args: &str) -> io::Result<()> {
     let account = user_sid()?;
-    let temp = private_xml(&xml(exe, &account)?)?;
+    let temp = private_xml(&xml(exe, &account, args)?)?;
     let name = name()?;
     run(&["/Create".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()])
 }
@@ -165,7 +217,7 @@ mod tests {
     use super::*;
     #[test]
     fn xml_escapes_values_and_sets_required_options() {
-        let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b").unwrap();
+        let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b", "supervise").unwrap();
         for part in ["a &amp; b", "a&lt;b", "<LogonType>InteractiveToken</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>", "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "<Hidden>true</Hidden>", "<Interval>PT1M</Interval>", "<Count>999</Count>"] { assert!(s.contains(part), "missing {part}"); }
     }
 

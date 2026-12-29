@@ -14,6 +14,7 @@ fn journal_path(old: &Path) -> io::Result<PathBuf> {
     name.push(".swap-journal");
     Ok(old.with_file_name(name))
 }
+pub fn pending(old: &Path) -> io::Result<bool> { journal_path(old)?.try_exists() }
 fn leaf(path: &Path) -> io::Result<&OsStr> {
     match (path.components().next(), path.components().nth(1)) {
         (Some(Component::Normal(name)), None) => Ok(name),
@@ -213,6 +214,40 @@ mod tests {
     #[test] fn directory_crash_after_first_phase() { directory_crash(2); }
     #[test] fn directory_crash_after_second_rename() { directory_crash(3); }
     #[test] fn directory_crash_after_second_phase() { directory_crash(4); }
+
+    #[test]
+    fn running_executable_child() {
+        let Some(dir) = std::env::var_os("REPOSUITE_SWAP_TEST_CHILD") else { return };
+        let dir = PathBuf::from(dir);
+        fs::write(dir.join("ready"), b"ready").unwrap();
+        while !dir.join("stop").exists() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    }
+
+    #[test]
+    fn replaces_running_executable_and_cleans_up_after_exit() {
+        let dir = std::env::temp_dir().join(format!("rs-swap-running-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("old.exe");
+        let new = dir.join(".old.exe.123.1.new");
+        let backup = dir.join(".old.exe.123.1.old");
+        fs::copy(std::env::current_exe().unwrap(), &old).unwrap();
+        fs::write(&new, b"replacement").unwrap();
+        let mut child = std::process::Command::new(&old).args(["--exact", "swap_windows::tests::running_executable_child"])
+            .env("REPOSUITE_SWAP_TEST_CHILD", &dir).spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dir.join("ready").exists() {
+            if std::time::Instant::now() >= deadline { let _ = child.kill(); let _ = child.wait(); panic!("child did not start"); }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let result = replace(&old, &new, &backup);
+        fs::write(dir.join("stop"), b"stop").unwrap();
+        assert!(child.wait().unwrap().success());
+        result.unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"replacement");
+        cleanup(&old);
+        assert!(!backup.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
 
     #[test]

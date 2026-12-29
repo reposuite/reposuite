@@ -35,12 +35,20 @@ pub fn private_paths(id: &str) -> Paths {
     p
 }
 
+#[cfg(windows)]
+pub fn recover_store(p: &Paths) -> io::Result<()> {
+    let gateway = match p.gateway.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    swap_windows::recover(&gateway.join("store"))
+}
+
 pub struct Migration {
-    #[cfg(unix)]
     store: PathBuf,
     backup: PathBuf,
     previous: Option<fs::File>,
-    #[cfg(unix)]
     installation_id: String,
 }
 
@@ -81,14 +89,31 @@ fn published(path: &Path) -> io::Result<Option<fs::File>> {
         Err(e) => return Err(e),
     };
     if !meta.is_dir() || meta.file_type().is_symlink() { return Err(io::Error::other("unsafe snapshot directory")); }
+    windows::reject_symlink(dir)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let directory = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(dir)?;
+    if directory.metadata()?.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("unsafe snapshot directory"));
+    }
+    service_windows::check_private(&directory)?;
     windows::reject_symlink(path)?;
-    match fs::File::open(path) {
-        Ok(f) if f.metadata()?.is_file() && f.metadata()?.len() > 0 => Ok(Some(f)),
+    match fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
+        Ok(f) if f.metadata()?.is_file() && f.metadata()?.len() > 0 && f.metadata()?.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+            service_windows::check_private(&f)?;
+            file_identity(&f)?;
+            Ok(Some(f))
+        },
         Ok(_) => Err(io::Error::other("unsafe gateway snapshot")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "upgrade_windows_tests.rs"]
+mod windows_tests;
 
 fn database(path: &Path, snapshot: bool) -> io::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -123,7 +148,6 @@ fn installation(db: &Connection) -> io::Result<String> {
     Ok(id)
 }
 
-#[cfg(unix)]
 fn validate_snapshot(path: &Path, expected: &str) -> io::Result<()> {
     let db = database(path, true)?;
     let integrity: String = db
@@ -158,6 +182,10 @@ fn validate_snapshot(path: &Path, expected: &str) -> io::Result<()> {
 
 impl Migration {
     pub fn begin(p: &Paths) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            recover_store(p)?;
+        }
         let store = p.gateway.join("store").canonicalize()?;
         // Gateway locateBackup derives the sibling from the resolved store.
         let mut name = store.as_os_str().to_owned();
@@ -166,12 +194,8 @@ impl Migration {
         // Pin the inode so a retained snapshot can never look freshly published.
         let previous = published(&backup)?;
         let installation_id = installation(&database(&store.join("host.sqlite3"), false)?)?;
-        #[cfg(windows)]
-        let _ = installation_id;
         Ok(Self {
-            #[cfg(unix)]
             installation_id,
-            #[cfg(unix)]
             store,
             backup,
             previous,
@@ -241,10 +265,50 @@ impl Migration {
     }
     #[cfg(windows)]
     pub fn recover(&self) -> io::Result<()> {
-        if published(&self.backup)?.is_none() && self.previous.is_none() { return Ok(()); }
-        Err(io::Error::new(io::ErrorKind::Unsupported, "upgrade snapshot recovery is not yet supported on Windows"))
+        let Some(mut src) = published(&self.backup)? else {
+            return if self.previous.is_some() { Err(io::Error::other("lost snapshot")) } else { Ok(()) };
+        };
+        if let Some(old) = &self.previous {
+            if file_identity(old)? == file_identity(&src)? { return Ok(()); }
+        }
+        let parent = self.store.parent().unwrap();
+        let name = self.store.file_name().unwrap().to_string_lossy();
+        let (staged, failed) = (0..1000).find_map(|n| {
+            let base = format!(".{name}.{}.{n}", std::process::id());
+            let staged = parent.join(format!("{base}.new"));
+            let failed = parent.join(format!("{base}.old"));
+            match create_private_dir(&staged) {
+                Ok(()) if !failed.exists() => Some(Ok((staged, failed))),
+                Ok(()) => { let _ = fs::remove_dir(&staged); None },
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        }).unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot allocate recovery directory")))?;
+        let target = staged.join("host.sqlite3");
+        let mut dst = service_windows::create_private_file(&target)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        drop(dst);
+        validate_snapshot(&target, &self.installation_id).map_err(|e| io::Error::other(format!(
+            "snapshot rejected: {e}. Store unchanged, inspect {}", staged.display()
+        )))?;
+        swap_windows::replace_directory(&self.store, &staged, &failed)?;
+        eprintln!("reposuite: restored gateway snapshot, failed store at {}", failed.display());
+        Ok(())
     }
 
+}
+
+#[cfg(windows)]
+fn file_identity(file: &fs::File) -> io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1 { return Err(io::Error::other("unsafe gateway snapshot")); }
+    Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
 #[cfg(all(test, unix))]

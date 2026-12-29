@@ -50,8 +50,9 @@ impl Write for UnixStream {
 impl Drop for UnixStream { fn drop(&mut self) { unsafe { closesocket(self.0); } } }
 
 pub fn reject_symlink(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::Error::other("refusing symlink")),
+        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Err(io::Error::other("refusing reparse point")),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),

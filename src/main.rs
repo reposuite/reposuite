@@ -90,7 +90,15 @@ fn mkdir700(p: &Path) {
 }
 #[cfg(windows)]
 fn mkdir700(p: &Path) {
-    if let Err(e) = fs::create_dir_all(p) { die(&format!("cannot create {}: {e}", p.display())); }
+    if !p.exists() {
+        if let Some(parent) = p.parent() {
+            if !parent.exists() { mkdir700(parent); }
+        }
+        if let Err(e) = service_windows::create_private_directory(p) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists { die(&format!("cannot create {}: {e}", p.display())); }
+        }
+    }
+    windows::reject_symlink(p).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", p.display())));
     let m = fs::symlink_metadata(p).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", p.display())));
     if !m.is_dir() || m.file_type().is_symlink() { die("unsafe directory"); }
 }
@@ -100,7 +108,7 @@ fn create_private_dir(p: &Path) -> std::io::Result<()> {
 }
 #[cfg(windows)]
 fn create_private_dir(p: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new().create(p)
+    service_windows::create_private_directory(p)
 }
 // Match the gateway's ancestor policy before starting the service, so setup
 // can report the offending directory while it still has the user's terminal.
@@ -731,9 +739,6 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 
 #[cfg(windows)]
 fn cmd_setup(p: &Paths, quiet: bool) {
-    if p.gateway.join("store/host.sqlite3").exists() {
-        die("setup with an existing gateway store is unavailable on Windows: snapshot recovery is not supported");
-    }
     let exe = env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
     let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
     if service_windows::exists() { die("service already installed; uninstall it before setting up again"); }
@@ -746,20 +751,77 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     stage(&exe, &vdir, "reposuite.exe").unwrap_or_else(|e| die(&format!("copy reposuite.exe: {e}")));
     for dir in [&p.gateway, &p.gateway.join("store"), &p.gateway.join("cloud"), p.socket.parent().unwrap()] { mkdir700(dir); }
     service_windows::write_config(p).unwrap_or_else(|e| die(&format!("cannot write gateway configuration: {e}")));
-    let staged = vdir.join("reposuite.exe");
-    service_windows::install(&staged).unwrap_or_else(|e| die(&format!("cannot install service: {e}")));
-    let fail = |reason: &str| -> ! {
-        if let Err(e) = service_windows::delete(p) { die(&format!("{reason}; cannot remove service: {e}")); }
-        die(reason)
-    };
-    if let Err(e) = service_windows::start(p) {
-        fail(&format!("cannot start service: {e}"));
-    }
-    if !health_wait(p, true) {
-        fail("service health verification failed");
-    }
-    fs::write(p.root.join("current-version"), VERSION).unwrap_or_else(|e| fail(&format!("cannot record activation: {e}")));
+    apply_windows_runtime(p, VERSION, &vdir, false);
     if !quiet { ok(&format!("setup complete (v{VERSION})")); }
+}
+
+#[cfg(windows)]
+fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
+    let previous = current_version(p);
+    let had_task = service_windows::exists();
+    let was_active = service_windows::active(p);
+    let previous_exe = previous.as_ref().map(|v| p.versions.join(v).join("bin/reposuite.exe"));
+    if had_task && previous_exe.as_ref().is_none_or(|exe| !exe.is_file()) {
+        die("cannot determine previous service executable");
+    }
+    let exe = bin.join("reposuite.exe");
+    if !exe.is_file() { die("target service executable is missing"); }
+    if had_task { service_windows::stop(p).unwrap_or_else(|e| die(&format!("cannot stop previous service: {e}"))); }
+    let gated = !rollback && p.gateway.join("store/host.sqlite3").try_exists()
+        .unwrap_or_else(|e| die(&format!("cannot inspect gateway store: {e}")));
+    let migration = if gated {
+        Some(upgrade::Migration::begin(p).unwrap_or_else(|e| {
+            if was_active { service_windows::start(p).unwrap_or_else(|restore| die(&format!("RECOVERY FAILED — cannot restart previous service: {restore}"))); }
+            die(&format!("snapshot inspection: {e}"))
+        }))
+    } else { None };
+    let check = upgrade::private_paths(&std::process::id().to_string());
+    let fail = |reason: &str| -> ! {
+        if service_windows::exists() {
+            let running = if service_windows::active(&check) { &check } else { p };
+            service_windows::delete(running).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — {reason}; cannot stop service: {e}")));
+        }
+        if service_windows::active(&check) || service_windows::active(p) { die("RECOVERY FAILED — service is still running"); }
+        if let Some(m) = &migration {
+            m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED — gateway restore: {e}")));
+        }
+        let _ = fs::remove_dir_all(&check.root);
+        let version_file = p.root.join("current-version");
+        if let Some(version) = &previous {
+            fs::write(version_file, version).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restore activation: {e}")));
+        } else if let Err(e) = fs::remove_file(version_file) {
+            if e.kind() != std::io::ErrorKind::NotFound { die(&format!("RECOVERY FAILED — cannot clear activation: {e}")); }
+        }
+        if let Some(exe) = &previous_exe {
+            if had_task {
+                service_windows::install(exe).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restore task: {e}")));
+                if was_active {
+                    service_windows::start(p).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restart previous service: {e}")));
+                    if !health_wait(p, false) { die("RECOVERY FAILED — previous service did not become ready"); }
+                }
+            }
+        }
+        die(&format!("{reason} — previous runtime restored"));
+    };
+    if gated {
+        if create_private_dir(&check.root).is_err() { fail("cannot isolate readiness check"); }
+        mkdir700(&check.gateway);
+        mkdir700(&check.relay);
+        if let Err(e) = service_windows::install_check(&exe, std::process::id()) { fail(&format!("cannot install readiness check: {e}")); }
+        if let Err(e) = service_windows::start(&check) { fail(&format!("cannot start readiness check: {e}")); }
+        if !health_wait(&check, true) { fail("readiness check failed"); }
+        if let Err(e) = service_windows::stop(&check) { fail(&format!("cannot stop readiness check: {e}")); }
+        let _ = fs::remove_dir_all(&check.root);
+    }
+    if let Err(e) = service_windows::install(&exe) { fail(&format!("cannot install service: {e}")); }
+    if let Err(e) = fs::write(p.root.join("current-version"), version) { fail(&format!("cannot record activation: {e}")); }
+    if gated {
+        if let Err(e) = service_windows::start(p) { die(&format!("public start failed — automatic rollback disabled: {e}")); }
+        if !health_wait(p, false) { die("public start failed — automatic rollback disabled"); }
+    } else {
+        if let Err(e) = service_windows::start(p) { fail(&format!("cannot start service: {e}")); }
+        if !health_wait(p, true) { fail("service health verification failed"); }
+    }
 }
 
 fn cloud_endpoint(p: &Paths) -> String {
@@ -1295,7 +1357,27 @@ fn cmd_update_apply(p: &Paths) {
     ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
 }
 #[cfg(windows)]
-fn cmd_update_apply(_p: &Paths) { die("update unavailable on Windows: snapshot recovery is not supported"); }
+fn cmd_update_apply(p: &Paths) {
+    let cur = current_version(p);
+    let sessions = running_sessions(p);
+    if sessions != 0 {
+        if sessions > 0 { die(&format!("{sessions} agent session(s) running — deferring activation")); }
+        die("Relay state unknown — deferring activation (fail closed)");
+    }
+    let b = pkg_bin_dir().unwrap_or_else(|| die("new package carries no platform binaries"));
+    mkdir700(&p.versions);
+    let version_dir = p.versions.join(VERSION);
+    create_private_dir(&version_dir).unwrap_or_else(|e| die(&format!("cannot stage {VERSION}: {e}")));
+    let vdir = version_dir.join("bin");
+    create_private_dir(&vdir).unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
+    for name in OWNED_BINS {
+        let file = format!("{name}.exe");
+        stage(&b.join(&file), &vdir, &file).unwrap_or_else(|e| die(&format!("copy {file}: {e}")));
+    }
+    stage(&env::current_exe().unwrap(), &vdir, "reposuite.exe").unwrap_or_else(|e| die(&e.to_string()));
+    apply_windows_runtime(p, VERSION, &vdir, false);
+    ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
+}
 
 #[cfg(unix)]
 fn cmd_rollback(p: &Paths) {
@@ -1314,7 +1396,21 @@ fn cmd_rollback(p: &Paths) {
     ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
 }
 #[cfg(windows)]
-fn cmd_rollback(_p: &Paths) { die("rollback unavailable on Windows: snapshot recovery is not supported"); }
+fn cmd_rollback(p: &Paths) {
+    let cur = current_version(p);
+    let mut versions: Vec<String> = fs::read_dir(&p.versions).ok().map(|it| it.flatten()
+        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    versions.retain(|v| Some(v) != cur.as_ref());
+    versions.sort_by(|a, b| cmp_ver(a, b));
+    let target = versions.pop().unwrap_or_else(|| die("no previous version to roll back to"));
+    let sessions = running_sessions(p);
+    if sessions != 0 {
+        if sessions > 0 { die(&format!("{sessions} agent session(s) running — stop them first")); }
+        die("Relay state unknown — refusing rollback (fail closed)");
+    }
+    apply_windows_runtime(p, &target, &p.versions.join(&target).join("bin"), true);
+    ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
+}
 
 fn cmd_update_check() {
     let out = Command::new("npm").args(["view", "reposuite", "dist-tags", "--json"]).output()
@@ -1524,6 +1620,10 @@ fn main() {
         }
         _ => None,
     };
+    #[cfg(windows)]
+    if _lock.is_some() {
+        upgrade::recover_store(&p).unwrap_or_else(|e| die(&format!("cannot recover gateway store: {e}")));
+    }
     match sub.as_slice() {
         ["supervise-check", id] if id.parse::<u32>().is_ok() => {
             supervisor::run(&upgrade::private_paths(id), &p.gateway.join("store"), true).unwrap_or_else(|e| die(&e.to_string()))
