@@ -31,12 +31,12 @@ fn decode(value: &serde_json::Value) -> io::Result<OsString> {
 // Callers hold the runtime lock. The immutable first record is flushed before
 // either rename; later records are diagnostic. Recovery uses the names on disk
 // because a crash can occur between a rename and recording its phase.
-fn prepare(old: &Path, new: &Path, backup: &Path) -> io::Result<fs::File> {
+fn prepare(old: &Path, new: &Path, backup: &Path, retain_backup: bool) -> io::Result<fs::File> {
     let parent = old.parent().ok_or_else(|| io::Error::other("invalid swap destination"))?;
     if new.parent() != Some(parent) || backup.parent() != Some(parent) || old == new || old == backup || new == backup {
         return Err(io::Error::other("swap paths must be distinct siblings"));
     }
-    let record = serde_json::json!({"old": encode(old.file_name().unwrap()), "new": encode(new.file_name().unwrap()), "backup": encode(backup.file_name().unwrap()), "phase": "prepared"});
+    let record = serde_json::json!({"old": encode(old.file_name().unwrap()), "new": encode(new.file_name().unwrap()), "backup": encode(backup.file_name().unwrap()), "phase": "prepared", "retain_backup": retain_backup});
     let journal = journal_path(old)?;
     let tmp = journal.with_extension("journal.tmp");
     let mut file = super::service_windows::create_private_file(&tmp)?;
@@ -97,6 +97,10 @@ pub fn recover(old: &Path) -> io::Result<()> {
     let new = parent.join(new_name);
     let backup = parent.join(backup_name);
     for p in [old, &new, &backup] { super::windows::reject_symlink(p)?; }
+    let retain_backup = match record.get("retain_backup") {
+        Some(value) => value.as_bool().ok_or_else(|| io::Error::other("invalid swap journal"))?,
+        None => false, // Journals created by earlier versions contain only files.
+    };
     match (exists(old)?, exists(&new)?, exists(&backup)?) {
         (true, true, false) => { move_file(old, &backup)?; move_file(&new, old)?; }
         (false, true, true) => move_file(&new, old)?,
@@ -105,7 +109,7 @@ pub fn recover(old: &Path) -> io::Result<()> {
     }
     fs::remove_file(journal)?;
     // A running executable may keep the displaced file open.
-    let _ = fs::remove_file(backup);
+    if !retain_backup { let _ = fs::remove_file(backup); }
     Ok(())
 }
 
@@ -126,18 +130,27 @@ pub fn cleanup(old: &Path) {
 }
 
 pub fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
+    replace_inner(old, new, backup, false)
+}
+
+#[allow(dead_code)]
+pub fn replace_directory(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
+    replace_inner(old, new, backup, true)
+}
+
+fn replace_inner(old: &Path, new: &Path, backup: &Path, retain_backup: bool) -> io::Result<()> {
     recover(old)?;
     for path in [old, new, backup] { super::windows::reject_symlink(path)?; }
     if !exists(old)? { return move_file(new, old); }
     if exists(backup)? { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "swap backup already exists")); }
-    let mut journal = prepare(old, new, backup)?;
+    let mut journal = prepare(old, new, backup, retain_backup)?;
     move_file(old, backup)?;
     phase(&mut journal, "old-moved")?;
     move_file(new, old)?;
     phase(&mut journal, "new-moved")?;
     drop(journal);
     fs::remove_file(journal_path(old)?)?;
-    let _ = fs::remove_file(backup);
+    if !retain_backup { let _ = fs::remove_file(backup); }
     Ok(())
 }
 
@@ -152,7 +165,7 @@ mod tests {
         let backup = dir.join(".old.exe.123.1.old");
         fs::write(&old, b"old").unwrap();
         fs::write(&new, b"new").unwrap();
-        let mut journal = prepare(&old, &new, &backup).unwrap();
+        let mut journal = prepare(&old, &new, &backup, false).unwrap();
         if point >= 1 { move_file(&old, &backup).unwrap(); }
         if point >= 2 { phase(&mut journal, "old-moved").unwrap(); }
         if point >= 3 { move_file(&new, &old).unwrap(); }
@@ -169,4 +182,54 @@ mod tests {
     #[test] fn crash_after_first_phase() { crash(2); }
     #[test] fn crash_after_second_rename() { crash(3); }
     #[test] fn crash_after_second_phase() { crash(4); }
+
+    fn directory_crash(point: u8) {
+        let dir = std::env::temp_dir().join(format!("rs-swap-dir-{}-{point}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("store");
+        let new = dir.join(".store.123.1.new");
+        let backup = dir.join(".store.123.1.old");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(old.join("host.sqlite3"), b"failed").unwrap();
+        fs::write(old.join("host.sqlite3-wal"), b"wal").unwrap();
+        fs::write(new.join("host.sqlite3"), b"snapshot").unwrap();
+        let mut journal = prepare(&old, &new, &backup, true).unwrap();
+        if point >= 1 { move_file(&old, &backup).unwrap(); }
+        if point >= 2 { phase(&mut journal, "old-moved").unwrap(); }
+        if point >= 3 { move_file(&new, &old).unwrap(); }
+        if point >= 4 { phase(&mut journal, "new-moved").unwrap(); }
+        drop(journal);
+        recover(&old).unwrap();
+        assert_eq!(fs::read(old.join("host.sqlite3")).unwrap(), b"snapshot");
+        assert_eq!(fs::read(backup.join("host.sqlite3")).unwrap(), b"failed");
+        assert_eq!(fs::read(backup.join("host.sqlite3-wal")).unwrap(), b"wal");
+        assert!(!new.exists() && !journal_path(&old).unwrap().exists());
+        recover(&old).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn directory_crash_prepared() { directory_crash(0); }
+    #[test] fn directory_crash_after_first_rename() { directory_crash(1); }
+    #[test] fn directory_crash_after_first_phase() { directory_crash(2); }
+    #[test] fn directory_crash_after_second_rename() { directory_crash(3); }
+    #[test] fn directory_crash_after_second_phase() { directory_crash(4); }
+
+
+    #[test]
+    fn directory_swap_keeps_displaced_store() {
+        let dir = std::env::temp_dir().join(format!("rs-swap-dir-direct-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("store");
+        let new = dir.join(".store.123.1.new");
+        let backup = dir.join(".store.123.1.old");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(old.join("old"), b"failed").unwrap();
+        fs::write(new.join("new"), b"snapshot").unwrap();
+        replace_directory(&old, &new, &backup).unwrap();
+        assert_eq!(fs::read(old.join("new")).unwrap(), b"snapshot");
+        assert_eq!(fs::read(backup.join("old")).unwrap(), b"failed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 }
