@@ -1,15 +1,28 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 // Serialize CLI service changes across snapshot, both starts and recovery.
+#[cfg(unix)]
 pub fn lock(p: &Paths) -> fs::File {
     let file = fs::File::open(&p.root).unwrap_or_else(|e| die(&e.to_string()));
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         die("another runtime change is in progress");
     }
+    file
+}
+
+#[cfg(windows)]
+pub fn lock(p: &Paths) -> fs::File {
+    let path = p.root.join(".runtime.lock");
+    windows::reject_symlink(&path).unwrap_or_else(|e| die(&e.to_string()));
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).open(path)
+        .unwrap_or_else(|e| die(&e.to_string()));
+    windows::lock_file(&file, true).unwrap_or_else(|_| die("another runtime change is in progress"));
     file
 }
 
@@ -23,12 +36,15 @@ pub fn private_paths(id: &str) -> Paths {
 }
 
 pub struct Migration {
+    #[cfg(unix)]
     store: PathBuf,
     backup: PathBuf,
     previous: Option<fs::File>,
+    #[cfg(unix)]
     installation_id: String,
 }
 
+#[cfg(unix)]
 fn published(path: &Path) -> io::Result<Option<fs::File>> {
     let dir = path.parent().unwrap();
     if !dir.try_exists()? {
@@ -51,6 +67,24 @@ fn published(path: &Path) -> io::Result<Option<fs::File>> {
             }
             Ok(Some(f))
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn published(path: &Path) -> io::Result<Option<fs::File>> {
+    let dir = path.parent().unwrap();
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err(io::Error::other("unsafe snapshot directory")); }
+    windows::reject_symlink(path)?;
+    match fs::File::open(path) {
+        Ok(f) if f.metadata()?.is_file() && f.metadata()?.len() > 0 => Ok(Some(f)),
+        Ok(_) => Err(io::Error::other("unsafe gateway snapshot")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -89,6 +123,7 @@ fn installation(db: &Connection) -> io::Result<String> {
     Ok(id)
 }
 
+#[cfg(unix)]
 fn validate_snapshot(path: &Path, expected: &str) -> io::Result<()> {
     let db = database(path, true)?;
     let integrity: String = db
@@ -131,14 +166,19 @@ impl Migration {
         // Pin the inode so a retained snapshot can never look freshly published.
         let previous = published(&backup)?;
         let installation_id = installation(&database(&store.join("host.sqlite3"), false)?)?;
+        #[cfg(windows)]
+        let _ = installation_id;
         Ok(Self {
+            #[cfg(unix)]
             installation_id,
+            #[cfg(unix)]
             store,
             backup,
             previous,
         })
     }
 
+    #[cfg(unix)]
     pub fn recover(&self) -> io::Result<()> {
         let Some(mut src) = published(&self.backup)? else {
             if self.previous.is_some() {
@@ -199,9 +239,15 @@ impl Migration {
         );
         Ok(())
     }
+    #[cfg(windows)]
+    pub fn recover(&self) -> io::Result<()> {
+        if published(&self.backup)?.is_none() && self.previous.is_none() { return Ok(()); }
+        Err(io::Error::new(io::ErrorKind::Unsupported, "upgrade snapshot recovery is not yet supported on Windows"))
+    }
+
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

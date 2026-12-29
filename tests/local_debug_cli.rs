@@ -28,7 +28,7 @@ fn snapshot(d: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
         for e in fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
-            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            let rel = p.strip_prefix(base).unwrap().components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             if p.is_dir() {
                 out.push((rel + "/", Vec::new()));
                 walk(base, &p, out);
@@ -51,6 +51,8 @@ impl Drop for Fixture {
 fn run(home: Option<&Path>, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_reposuite"));
     c.args(args).env_clear();
+    #[cfg(windows)]
+    c.env("LOCALAPPDATA", home.filter(|h| !h.as_os_str().is_empty()).unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR"))));
     if let Some(h) = home {
         c.env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))

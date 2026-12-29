@@ -6,8 +6,15 @@
 use std::env;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::UnixStream;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OWNED_BINS: [&str; 2] = ["reposuite-gateway", "reposuite-relay"];
+#[cfg(unix)]
+mod supervisor;
+#[cfg(windows)]
+#[path = "supervisor_windows.rs"]
 mod supervisor;
 mod upgrade;
 const OWNED_UNITS: [&str; 1] = ["reposuited.service"];
@@ -29,6 +40,7 @@ struct Paths {
     root: PathBuf, versions: PathBuf, current: PathBuf, gateway: PathBuf,
     relay: PathBuf, env_file: PathBuf, socket: PathBuf, units: PathBuf,
 }
+#[cfg(unix)]
 fn paths() -> Paths {
     let data = xdg("XDG_DATA_HOME", ".local/share");
     let conf = xdg("XDG_CONFIG_HOME", ".config");
@@ -42,8 +54,20 @@ fn paths() -> Paths {
         units: conf.join("systemd/user"), root,
     }
 }
+#[cfg(windows)]
+fn paths() -> Paths {
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA")
+        .unwrap_or_else(|| die("LOCALAPPDATA is not set"))).join("reposuite");
+    Paths {
+        versions: root.join("versions"), current: root.join("current"),
+        gateway: root.join("gateway"), relay: root.join("relay"),
+        env_file: root.join("gateway.env"), socket: root.join("run/gateway.sock"),
+        units: root.join("services"), root,
+    }
+}
 fn die(msg: &str) -> ! { eprintln!("reposuite: {msg}"); std::process::exit(1) }
 fn ok(msg: &str) { println!("reposuite: {msg}") }
+#[cfg(unix)]
 fn mkdir700(p: &Path) {
     if !p.exists() {
         if let Some(parent) = p.parent() {
@@ -60,8 +84,23 @@ fn mkdir700(p: &Path) {
     dir.set_permissions(fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| die(&format!("cannot chmod 700 {}: {e}", p.display())));
 }
+#[cfg(windows)]
+fn mkdir700(p: &Path) {
+    if let Err(e) = fs::create_dir_all(p) { die(&format!("cannot create {}: {e}", p.display())); }
+    let m = fs::symlink_metadata(p).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", p.display())));
+    if !m.is_dir() || m.file_type().is_symlink() { die("unsafe directory"); }
+}
+#[cfg(unix)]
+fn create_private_dir(p: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(p)
+}
+#[cfg(windows)]
+fn create_private_dir(p: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().create(p)
+}
 // Match the gateway's ancestor policy before starting the service, so setup
 // can report the offending directory while it still has the user's terminal.
+#[cfg(unix)]
 fn check_ancestors(path: &Path) {
     for dir in path.ancestors().skip(1) {
         let m = fs::metadata(dir).unwrap_or_else(|e| die(&format!("cannot inspect {}: {e}", dir.display())));
@@ -72,6 +111,8 @@ fn check_ancestors(path: &Path) {
         }
     }
 }
+#[cfg(windows)]
+fn check_ancestors(_path: &Path) {}
 fn have(cmd: &str) -> bool {
     env::var("PATH").map(|p| p.split(':').any(|d| Path::new(d).join(cmd).exists())).unwrap_or(false)
 }
@@ -97,8 +138,14 @@ fn activate(p: &Paths, version: &str) -> std::io::Result<()> {
     let target = p.versions.join(version);
     if !target.exists() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "version not installed")); }
     let tmp = p.current.with_extension("tmp");
+    #[cfg(unix)]
     let _ = fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&tmp);
+    #[cfg(unix)]
     std::os::unix::fs::symlink(fs::canonicalize(&target)?, &tmp)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(fs::canonicalize(&target)?, &tmp)?;
     fs::rename(&tmp, &p.current)
 }
 // pkg_bin_dir: binaries inside THIS installed npm package (new version).
@@ -256,11 +303,15 @@ WantedBy=default.target
         p.socket.parent().unwrap().parent().unwrap().display(), bin.display());
     fs::write(p.units.join(OWNED_UNITS[0]), unit)?;
     // Environment defaults apply only on first install. Keep local overrides verbatim.
-    let mut config = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p.env_file) {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] options.mode(0o600);
+    let mut config = match options.open(&p.env_file) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
         Err(e) => return Err(e),
     };
+    #[cfg(unix)]
     config.set_permissions(fs::Permissions::from_mode(0o600))?;
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
@@ -325,6 +376,7 @@ fn owned_pids(p: &Paths) -> Vec<u32> {
     }
     out
 }
+#[cfg(unix)]
 fn kill_pids(pids: &[u32]) {
     for pid in pids { unsafe { libc::kill(*pid as i32, libc::SIGTERM); } }
     for _ in 0..40 { // ~20s graceful shutdown window
@@ -332,6 +384,17 @@ fn kill_pids(pids: &[u32]) {
         std::thread::sleep(Duration::from_millis(500));
     }
     for pid in pids { unsafe { libc::kill(*pid as i32, libc::SIGKILL); } }
+}
+
+#[cfg(windows)]
+fn kill_pids(pids: &[u32]) {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE}};
+    for pid in pids {
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, *pid);
+            if !h.is_null() { TerminateProcess(h, 1); CloseHandle(h); }
+        }
+    }
 }
 
 fn restore(p: &Paths, s: &Snapshot) -> bool {
@@ -342,8 +405,10 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
     }
     match &s.config {
         Some(bytes) if fs::read(&p.env_file).ok().as_ref() != Some(bytes) => {
-            all &= fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
-                .open(&p.env_file).and_then(|mut f| f.write_all(bytes)).is_ok();
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)] options.mode(0o600);
+            all &= options.open(&p.env_file).and_then(|mut f| f.write_all(bytes)).is_ok();
         }
         None if p.env_file.exists() => all &= fs::remove_file(&p.env_file).is_ok(),
         _ => (),
@@ -456,7 +521,7 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path, action: Activation) {
     let units = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
     if !svc("enable", &units) { fail("service enable failed"); }
     if gated {
-        if fs::DirBuilder::new().mode(0o700).create(&check.root).is_err() { fail("cannot isolate readiness check"); }
+        if create_private_dir(&check.root).is_err() { fail("cannot isolate readiness check"); }
         mkdir700(&check.gateway);
         mkdir700(&check.relay);
         migration.get_or_init(|| upgrade::Migration::begin(p)
@@ -481,10 +546,13 @@ fn apply_runtime(p: &Paths, version: &str, bin: &Path, action: Activation) {
 }
 
 // ---- protected invite input: /dev/tty with echo disabled, always restored ----
+#[cfg(unix)]
 struct EchoGuard { fd: i32, saved: libc::termios }
+#[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) { unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved); } }
 }
+#[cfg(unix)]
 fn read_hidden(prompt: &str, stdin: bool) -> Result<String, String> {
     use std::io::BufRead;
     let f = if stdin { None } else {
@@ -517,8 +585,46 @@ fn read_hidden(prompt: &str, stdin: bool) -> Result<String, String> {
         Err(e) => Err(format!("terminal read failed ({e})")),
     }
 }
+#[cfg(windows)]
+fn read_hidden(prompt: &str, stdin: bool) -> Result<String, String> {
+    use std::io::BufRead;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, SetConsoleMode, ENABLE_ECHO_INPUT};
+
+    struct EchoGuard { handle: windows_sys::Win32::Foundation::HANDLE, saved: u32 }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) { unsafe { SetConsoleMode(self.handle, self.saved); } }
+    }
+    let console = if stdin { None } else {
+        Some(fs::OpenOptions::new().read(true).write(true).open("CONIN$")
+            .map_err(|e| format!("cannot open console ({e})"))?)
+    };
+    let input = std::io::stdin();
+    let handle = console.as_ref().map(AsRawHandle::as_raw_handle)
+        .unwrap_or_else(|| input.as_raw_handle());
+    let mut saved = 0;
+    if unsafe { GetConsoleMode(handle, &mut saved) } == 0 {
+        return Err("cannot read terminal attributes — refusing to read the invite".into());
+    }
+    if unsafe { SetConsoleMode(handle, saved & !ENABLE_ECHO_INPUT) } == 0 {
+        return Err("cannot disable terminal echo — refusing to read the invite".into());
+    }
+    let guard = EchoGuard { handle, saved };
+    eprint!("{prompt}");
+    let mut line = String::new();
+    let result = match &console {
+        Some(f) => std::io::BufReader::new(f).read_line(&mut line),
+        None => input.lock().read_line(&mut line),
+    };
+    drop(guard);
+    eprintln!();
+    result.map(|_| line.trim().to_string()).map_err(|e| format!("terminal read failed ({e})"))
+}
 fn read_invite(value: Option<&str>) -> String {
+    #[cfg(unix)]
     let stdin_tty = unsafe { libc::isatty(0) } == 1;
+    #[cfg(windows)]
+    let stdin_tty = std::io::stdin().is_terminal();
     let invite = if let Some(value) = value.filter(|v| *v != "-") {
         value.trim().to_string()
     } else if stdin_tty {
@@ -597,11 +703,21 @@ fn binding(p: &Paths) -> Binding {
 
 fn attempt_path(p: &Paths) -> PathBuf { p.gateway.join("cloud/cli-pair-attempt.json") }
 
+#[cfg(unix)]
 fn attempt_lock(p: &Paths) -> std::io::Result<fs::File> {
     let lock = fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW).open(p.gateway.join("cloud/cli-pair-attempt.lock"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error()); }
     Ok(lock)
+}
+
+#[cfg(windows)]
+fn attempt_lock(p: &Paths) -> std::io::Result<fs::File> {
+    let path = p.gateway.join("cloud/cli-pair-attempt.lock");
+    windows::reject_symlink(&path)?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
+    windows::lock_file(&file, false)?;
+    Ok(file)
 }
 
 fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()> {
@@ -616,7 +732,10 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
     let raw = serde_json::to_vec(&serde_json::json!({"pair_id":state["pair_id"], "pair_secret":state["pair_secret"], "initiation_id":state["initiation_id"], "pair_server":state["pair_server"], "deadline_unix":now.saturating_add(expires_in)}))?;
     let path = attempt_path(p);
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] options.mode(0o600);
+    let mut file = options.open(&tmp)?;
     let result = (|| { file.write_all(&raw)?; file.sync_all()?; fs::rename(&tmp, &path)?;
         fs::File::open(path.parent().unwrap())?.sync_all() })();
     if result.is_err() { let _ = fs::remove_file(&tmp); }
@@ -876,6 +995,7 @@ fn pair_instructions<'a>(begin: &'a serde_json::Value, endpoint: &str) -> Result
 
 static PAIR_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn interrupt_pair(_: libc::c_int) {
     PAIR_INTERRUPTED.store(true, Ordering::Relaxed);
 }
@@ -896,8 +1016,12 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
     // Browser device-authorization flow (ADR-PAIR-001): the gateway daemon
     // owns the device_secret. The app initiation token is provided in argv.
     // Only set a flag in the signal handler. Cancel over the socket in normal code.
+    #[cfg(unix)]
     let previous = unsafe { libc::signal(libc::SIGINT, interrupt_pair as *const () as libc::sighandler_t) };
+    #[cfg(unix)]
     if previous == libc::SIG_ERR { die("cannot install pairing interrupt handler"); }
+    #[cfg(windows)]
+    if !windows::install_pair_handler() { die("cannot install pairing interrupt handler"); }
     let begin = match cloud_pair_begin(p, opts) {
         Ok(v) => v,
         Err(e) => die(&format!("cannot start browser pairing: {e}")),
@@ -933,6 +1057,7 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
             match s.get("status").and_then(|v| v.as_str()).unwrap_or("unknown") {
                 "claimed" => {
                     if binding(p) != Binding::Durable { die("pairing recovery required: no durable credentials found"); }
+                    #[cfg(unix)]
                     unsafe { libc::signal(libc::SIGINT, previous); }
                     std::process::exit(wait_paired_online(p));
                 }
@@ -982,7 +1107,10 @@ fn cmd_doctor(p: &Paths) -> i32 {
     chk("reposuited active", is_active("reposuited"));
     chk("relay API reachable", relay_probe(p).is_some());
     let tok = p.relay.join("config/api.token");
+    #[cfg(unix)]
     chk("relay api.token 0600", tok.exists() && fs::metadata(&tok).map(|m| m.permissions().mode() & 0o777 == 0o600).unwrap_or(false));
+    #[cfg(windows)]
+    chk("relay api.token exists", tok.is_file());
     println!(" cloud:");
     match cloud_status(p) {
         None => chk("gateway cloud status reachable", false),
@@ -1017,6 +1145,7 @@ fn cmd_status(p: &Paths) {
     println!("activated version:      {}", current_version(p).unwrap_or_else(|| "none".into()));
 }
 
+#[cfg(unix)]
 fn service_op(verb: &str) {
     if !systemd_ok() { die("systemd --user unavailable"); }
     let units: Vec<&str> = OWNED_UNITS.iter().map(|u| u.trim_end_matches(".service")).collect();
@@ -1031,6 +1160,10 @@ fn service_op(verb: &str) {
     if !bad.is_empty() { die(&format!("{verb} incomplete: {} not {}", bad.join(", "), if want { "active" } else { "stopped" })); }
     ok(&format!("{verb}: {} {}", units.join(", "), if want { "active" } else { "stopped" }));
     cmd_status(&paths());
+}
+#[cfg(windows)]
+fn service_op(_verb: &str) {
+    die("service management not yet supported on Windows");
 }
 
 fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
@@ -1049,10 +1182,10 @@ fn cmd_update_apply(p: &Paths) {
     let b = pkg_bin_dir().unwrap_or_else(|| die("new package carries no platform binaries"));
     mkdir700(&p.versions);
     let version_dir = p.versions.join(VERSION);
-    fs::DirBuilder::new().mode(0o700).create(&version_dir)
+    create_private_dir(&version_dir)
         .unwrap_or_else(|e| die(&format!("cannot stage {VERSION} without overwriting an existing version: {e}")));
     let vdir = version_dir.join("bin");
-    fs::DirBuilder::new().mode(0o700).create(&vdir)
+    create_private_dir(&vdir)
         .unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
     for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
     stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
@@ -1110,7 +1243,10 @@ fn cmd_purge(p: &Paths, yes: bool) {
     if !yes {
         println!("purge-state permanently removes:");
         for r in &roots { println!("  {}", r.display()); }
+        #[cfg(unix)]
         let tty = unsafe { libc::isatty(0) } == 1;
+        #[cfg(windows)]
+        let tty = std::io::stdin().is_terminal();
         if !tty { die("non-interactive: pass --yes to confirm"); }
         let mut line = String::new();
         eprint!("type 'purge' to confirm: ");
@@ -1250,8 +1386,13 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    #[cfg(windows)]
+    if let [verb @ ("start" | "stop" | "restart")] = sub.as_slice() {
+        service_op(verb);
+    }
     let _lock = match sub.as_slice() {
         ["setup", ..] | ["update", "apply"] | ["update-apply" | "rollback" | "start" | "stop" | "restart" | "uninstall" | "purge-state" | "migrate", ..] => {
+            #[cfg(unix)]
             if matches!(sub.as_slice(), ["setup", ..]) && env::var_os("XDG_DATA_HOME").is_none() {
                 for dir in [home().join(".local"), home().join(".local/share")] {
                     if dir.exists() {
