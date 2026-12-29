@@ -586,8 +586,9 @@ fn binding(p: &Paths) -> Binding {
     let field = |k: &str| state[k].as_str().unwrap_or("");
     if !field("gateway").is_empty() && !field("credential").is_empty() {
         Binding::Durable
-    } else if !field("pending_invite").is_empty() && !field("invite_server").is_empty()
-        && field("invite_server") == cloud_endpoint(p) {
+    // An invite remains pending even after the configured endpoint changes.
+    // The gateway still owns that attempt and must reconcile it before retry.
+    } else if !field("pending_invite").is_empty() {
         Binding::Pending
     } else {
         Binding::Missing

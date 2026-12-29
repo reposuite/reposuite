@@ -281,6 +281,17 @@ fn restart_waits_for_saved_invite_without_resubmitting() {
 }
 
 #[test]
+fn mismatched_invite_server_is_still_a_pending_binding() {
+    let state = r#"{"pending_invite":"inv_id.secret","invite_server":"wss://wrong.invalid/gateway"}"#;
+    let mut g = Gateway::start("resume-wrong-server", state);
+    assert!(g.finish(1).contains("cannot be verified"));
+
+    let token = "a".repeat(64);
+    let mut g = Gateway::command("init-wrong-server", state, &["--initiate", &token]);
+    assert!(g.finish(1).contains("already paired or pairing in progress"));
+}
+
+#[test]
 fn restart_checks_connectivity_for_durable_credentials() {
     let mut g = Gateway::start("durable", DURABLE);
     let out = g.finish(1);
