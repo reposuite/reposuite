@@ -37,6 +37,7 @@ impl Gateway {
             .env("PATH", &root)
             .env("XDG_RUNTIME_DIR", &root)
             .env("XDG_DATA_HOME", &root)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -57,6 +58,10 @@ impl Gateway {
     }
 
     fn respond(&self, route: &str, status: &str, body: &str) {
+        self.respond_checked(route, status, body, None);
+    }
+
+    fn respond_checked(&self, route: &str, status: &str, body: &str, invite: Option<&str>) {
         if route == "POST /v1/cloud/pair-begin" && status == "200 OK" {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
                 if let Some(id) = value["pair_id"].as_str() {
@@ -73,9 +78,28 @@ impl Gateway {
             assert!(start.elapsed() < Duration::from_secs(6), "expected {route}");
             std::thread::sleep(Duration::from_millis(10));
         };
-        let mut buf = [0; 4096];
-        let n = conn.read(&mut buf).unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(route));
+        let mut request = Vec::new();
+        loop {
+            let mut buf = [0; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buf[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                assert!(headers.starts_with(route));
+                let len: usize = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+                }).unwrap();
+                if request.len() >= end + 4 + len {
+                    if let Some(invite) = invite {
+                        let payload: serde_json::Value = serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
+                        assert_eq!(payload["invite"], invite);
+                    }
+                    break;
+                }
+            }
+        }
         write!(
             conn,
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{}",
@@ -474,4 +498,53 @@ fn claimed_attempt_reports_unconfirmed_connectivity() {
     assert!(output.contains("connectivity not yet confirmed"));
     assert!(!output.contains("ONLINE"));
     assert!(!output.contains(&token));
+}
+
+
+#[test]
+fn invite_failure_paths_keep_canary_private() {
+    let invite = "inv_test.CanarySecret_987654321";
+    for (name, args, input, status, body) in [
+        ("stdin-error", vec!["--invite", "-"], Some(invite), "400 Bad Request", format!("{{\"error\":{{\"code\":\"{invite}\",\"message\":\"{invite}\"}}}}")),
+        ("stdin-raw", vec!["--invite", "-"], Some(invite), "500 Internal Server Error", format!("upstream rejected {invite}")),
+        ("legacy-error", vec!["--invite", invite], None, "409 Conflict", format!("{{\"error\":{{\"code\":\"pair_rejected\",\"message\":\"{invite}\"}}}}")),
+        ("implicit-stdin", vec!["--invite"], Some(invite), "400 Bad Request", format!("{invite}")),
+    ] {
+        let mut g = Gateway::command(name, "{}", &args);
+        let mut stdin = g.2.stdin.take().unwrap();
+        if let Some(input) = input {
+            writeln!(stdin, "{input}").unwrap();
+        }
+        g.respond_checked("POST /v1/cloud/pair", status, &body, Some(invite));
+        let output = g.finish(1);
+        drop(stdin);
+        assert!(!output.contains(invite), "secret leaked in {name}");
+    }
+    let mut g = Gateway::command("malformed-invite", "{}", &["--invite", "-"]);
+    writeln!(g.2.stdin.take().unwrap(), "{invite}!").unwrap();
+    let output = g.finish(1);
+    assert!(output.contains("malformed invite"));
+    assert!(!output.contains(invite));
+}
+
+#[test]
+fn doctor_withholds_sensitive_cloud_error() {
+    let secret = "CanarySecret_987654321";
+    let root = std::env::temp_dir().join(format!("rs-{}-doctor-secret", std::process::id()));
+    fs::create_dir_all(root.join("reposuite")).unwrap();
+    let socket = UnixListener::bind(root.join("reposuite/gateway.sock")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_reposuite"))
+        .arg("doctor").env_clear().env("HOME", &root).env("PATH", &root)
+        .env("XDG_RUNTIME_DIR", &root).env("XDG_DATA_HOME", &root)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (mut conn, _) = socket.accept().unwrap();
+    let mut request = [0; 4096];
+    assert!(conn.read(&mut request).unwrap() > 0);
+    let body = serde_json::json!({"enabled":true,"paired":false,"last_error":format!("authorization failed: {secret}")}).to_string();
+    write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("details withheld"));
+    fs::remove_dir_all(root).unwrap();
 }

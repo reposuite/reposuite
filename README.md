@@ -63,6 +63,12 @@ waits up to 10 minutes.
 3. Review the Gateway name and key, then approve. The Gateway completes
    pairing automatically.
 
+For a manual invite, run `reposuite pair --invite` and enter it at the
+hidden prompt. To supply it through a pipe without putting the secret in
+process arguments, use `reposuite pair --invite -`; it reads one line from
+standard input. `reposuite pair --invite VALUE` is also supported, but the
+value may be visible in process arguments and shell history.
+
 ### 3. Verify on the Gateway machine
 
 ```bash

@@ -485,11 +485,13 @@ struct EchoGuard { fd: i32, saved: libc::termios }
 impl Drop for EchoGuard {
     fn drop(&mut self) { unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved); } }
 }
-fn read_hidden(prompt: &str) -> Result<String, String> {
+fn read_hidden(prompt: &str, stdin: bool) -> Result<String, String> {
     use std::io::BufRead;
-    let f = fs::OpenOptions::new().read(true).open("/dev/tty")
-        .map_err(|e| format!("cannot open /dev/tty ({e})"))?;
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+    let f = if stdin { None } else {
+        Some(fs::OpenOptions::new().read(true).open("/dev/tty")
+            .map_err(|e| format!("cannot open /dev/tty ({e})"))?)
+    };
+    let fd = f.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(0);
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
     // FAIL CLOSED: if the terminal's echo state cannot be read or disabled,
     // refuse to read the invite rather than typing a secret in cleartext.
@@ -504,7 +506,10 @@ fn read_hidden(prompt: &str) -> Result<String, String> {
     let guard = EchoGuard { fd, saved };
     eprint!("{prompt}");
     let mut line = String::new();
-    let r = std::io::BufReader::new(&f).read_line(&mut line);
+    let r = match &f {
+        Some(f) => std::io::BufReader::new(f).read_line(&mut line),
+        None => std::io::stdin().lock().read_line(&mut line),
+    };
     drop(guard);
     eprintln!();
     match r {
@@ -512,16 +517,18 @@ fn read_hidden(prompt: &str) -> Result<String, String> {
         Err(e) => Err(format!("terminal read failed ({e})")),
     }
 }
-fn read_invite() -> String {
+fn read_invite(value: Option<&str>) -> String {
     let stdin_tty = unsafe { libc::isatty(0) } == 1;
-    let invite = if stdin_tty {
-        match read_hidden("invite (inv_<id>.<secret>): ") {
+    let invite = if let Some(value) = value.filter(|v| *v != "-") {
+        value.trim().to_string()
+    } else if stdin_tty {
+        match read_hidden("invite (inv_<id>.<secret>): ", value == Some("-")) {
             Ok(v) => v,
             Err(e) => die(&e),
         }
     } else {
         let mut s = String::new();
-        let _ = std::io::stdin().read_to_string(&mut s);
+        std::io::stdin().read_line(&mut s).unwrap_or_else(|_| die("cannot read invite from stdin"));
         s.trim().to_string()
     };
     let valid = invite.starts_with("inv_") && invite.contains('.')
@@ -932,9 +939,9 @@ fn cmd_pair(p: &Paths, opts: &PairOptions) {
     }
 }
 
-fn cmd_pair_manual(p: &Paths) {
+fn cmd_pair_manual(p: &Paths, value: Option<&str>) {
     resume_pairing(p, false);
-    let invite = read_invite();
+    let invite = read_invite(value);
     match cloud_pair(p, &invite) {
         Ok(_) => ok("invite accepted — waiting for the cloud handshake"),
         Err(e) => die(&format!("pairing failed: {e}")),
@@ -964,7 +971,9 @@ fn cmd_doctor(p: &Paths) -> i32 {
             chk("cloud transport enabled", b("enabled"));
             chk("gateway paired (durable identity)", b("paired"));
             if b("paired") { chk("cloud ONLINE (authenticated WSS)", b("online")); }
-            if let Some(e) = cs.get("last_error").and_then(|v| v.as_str()) { println!("  info last cloud error: {e}"); }
+            if cs.get("last_error").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty()) {
+                println!("  info: cloud reported an error (details withheld)");
+            }
         }
     }
     fail
@@ -1250,7 +1259,8 @@ fn main() {
             Ok(()) => ok("pairing cancelled"),
             Err(e) => die(&format!("cannot cancel pairing: {e}")),
         },
-        ["pair", "--invite"] => cmd_pair_manual(&p),
+        ["pair", "--invite"] => cmd_pair_manual(&p, None),
+        ["pair", "--invite", value] => cmd_pair_manual(&p, Some(value)),
         ["pair", rest @ ..] => {
             let opts = parse_pair_options(rest).unwrap_or_else(|e| die(&e));
             cmd_pair(&p, &opts);
@@ -1268,7 +1278,7 @@ fn main() {
         ["migrate"] => { mkdir700(&p.root); migrate_legacy(&p); }
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
-        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing; --invite = manual invite\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing for recovery\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+        _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing\n  pair --invite [VALUE|-]  manual invite; - reads one line from stdin (avoids process arguments)\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing for recovery\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
     }
 }
 
