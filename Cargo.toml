@@ -1,6 +1,6 @@
 [package]
 name = "reposuite"
-version = "0.4.0-rc1"
+version = "0.4.0"
 edition = "2021"
 description = "RepoSuite CLI — canonical user interface for the local runtime"
 license = "MIT"
