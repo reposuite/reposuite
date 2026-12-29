@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+// Mirror gateway internal/contract/contract.go CloudPairInvitePath and
+// host_registry.go's POST registration (gateway revision 992e9c8).
+const GATEWAY_PAIR_INVITE_ROUTE: &str = "POST /v1/cloud/pair-invite";
+
 struct Gateway(PathBuf, UnixListener, Child);
 
 impl Gateway {
@@ -86,7 +90,7 @@ impl Gateway {
             request.extend_from_slice(&buf[..n]);
             if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                 let headers = std::str::from_utf8(&request[..end]).unwrap();
-                assert!(headers.starts_with(route));
+                assert_eq!(headers.lines().next(), Some(format!("{route} HTTP/1.1").as_str()));
                 let len: usize = headers.lines().find_map(|line| {
                     let (name, value) = line.split_once(':')?;
                     name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
@@ -515,7 +519,7 @@ fn invite_failure_paths_keep_canary_private() {
         if let Some(input) = input {
             writeln!(stdin, "{input}").unwrap();
         }
-        g.respond_checked("POST /v1/cloud/pair", status, &body, Some(invite));
+        g.respond_checked(GATEWAY_PAIR_INVITE_ROUTE, status, &body, Some(invite));
         let output = g.finish(1);
         drop(stdin);
         assert!(!output.contains(invite), "secret leaked in {name}");
@@ -525,6 +529,26 @@ fn invite_failure_paths_keep_canary_private() {
     let output = g.finish(1);
     assert!(output.contains("malformed invite"));
     assert!(!output.contains(invite));
+}
+
+#[test]
+fn manual_stdin_invite_reaches_online() {
+    let invite = "inv_test.CanarySecret_987654321";
+    for (name, args) in [
+        ("stdin-success", vec!["--invite", "-"]),
+        ("implicit-stdin-success", vec!["--invite"]),
+    ] {
+        let mut g = Gateway::command(name, "{}", &args);
+        let mut stdin = g.2.stdin.take().unwrap();
+        writeln!(stdin, "{invite}").unwrap();
+        g.respond_checked(GATEWAY_PAIR_INVITE_ROUTE, "200 OK", r#"{"status":"authorized"}"#, Some(invite));
+        fs::write(g.0.join("reposuite/gateway/cloud/gateway.json"), DURABLE).unwrap();
+        g.reply("GET /v1/cloud/status", r#"{"paired":true,"online":true}"#);
+        let output = g.finish(0);
+        drop(stdin);
+        assert!(output.contains("cloud ONLINE"));
+        assert!(!output.contains(invite));
+    }
 }
 
 #[test]

@@ -202,7 +202,7 @@ fn cloud_status(p: &Paths) -> Option<serde_json::Value> {
 }
 fn cloud_pair(p: &Paths, invite: &str) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({ "invite": invite }).to_string();
-    pair_post(p, "/v1/cloud/pair", &body)
+    pair_post(p, "/v1/cloud/pair-invite", &body)
 }
 fn relay_probe(p: &Paths) -> Option<serde_json::Value> {
     let tok = fs::read_to_string(p.relay.join("config/api.token")).ok()?.trim().to_string();
