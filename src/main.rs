@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod service_windows;
+#[cfg(windows)]
 use windows::UnixStream;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -127,12 +129,20 @@ fn svc(verb: &str, units: &[&str]) -> bool {
     a.extend_from_slice(units);
     cmd_ok("systemctl", &a)
 }
+#[cfg(unix)]
 fn is_active(unit: &str) -> bool {
     Command::new("systemctl").args(["--user", "is-active", unit]).output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active").unwrap_or(false)
 }
+#[cfg(windows)]
+fn is_active(unit: &str) -> bool { unit == "reposuited" && service_windows::active(&paths()) }
+#[cfg(unix)]
 fn current_version(p: &Paths) -> Option<String> {
     fs::read_link(&p.current).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+#[cfg(windows)]
+fn current_version(p: &Paths) -> Option<String> {
+    fs::read_to_string(p.root.join("current-version")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 fn activate(p: &Paths, version: &str) -> std::io::Result<()> {
     let target = p.versions.join(version);
@@ -149,6 +159,7 @@ fn activate(p: &Paths, version: &str) -> std::io::Result<()> {
     fs::rename(&tmp, &p.current)
 }
 // pkg_bin_dir: binaries inside THIS installed npm package (new version).
+#[cfg(unix)]
 fn pkg_bin_dir() -> Option<PathBuf> {
     if let Ok(o) = env::var("REPOSUITE_BIN") {
         let p = PathBuf::from(o);
@@ -161,9 +172,21 @@ fn pkg_bin_dir() -> Option<PathBuf> {
     }
     None
 }
+#[cfg(windows)]
+fn pkg_bin_dir() -> Option<PathBuf> {
+    let dir = env::var_os("REPOSUITE_BIN").map(PathBuf::from).or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf))?;
+    OWNED_BINS.iter().all(|n| dir.join(format!("{n}.exe")).is_file()).then_some(dir)
+}
+#[cfg(unix)]
 fn installed_bin_dir(p: &Paths) -> Option<PathBuf> {
     let d = p.current.join("bin");
     if d.join("reposuite-gateway").exists() { Some(d) } else { None }
+}
+#[cfg(windows)]
+fn installed_bin_dir(p: &Paths) -> Option<PathBuf> {
+    let version = current_version(p)?;
+    let dir = p.versions.join(version).join("bin");
+    OWNED_BINS.iter().all(|n| dir.join(format!("{n}.exe")).is_file()).then_some(dir)
 }
 
 // ---- minimal HTTP over UnixStream / TCP (local only, no TLS) ----
@@ -451,7 +474,10 @@ fn health_wait(p: &Paths, inject: bool) -> bool {
         if std::time::Instant::now() >= deadline { break missing; }
         std::thread::sleep(Duration::from_millis(500));
     };
+    #[cfg(unix)]
     eprintln!("reposuite: health check timed out waiting for {last}; inspect service errors with: journalctl --user -u reposuited.service -n 50 --no-pager");
+    #[cfg(windows)]
+    eprintln!("reposuite: health check timed out waiting for {last}; inspect the supervisor and daemon errors");
     false
 }
 enum Activation { Setup, Update, Rollback }
@@ -643,6 +669,7 @@ fn read_invite(value: Option<&str>) -> String {
     invite
 }
 
+#[cfg(unix)]
 fn cmd_setup(p: &Paths, quiet: bool) {
     let b = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
     if is_active("reposuited") || (p.units.join(OLD_UNITS[1]).exists() && is_active("reposuite-relay")) {
@@ -674,6 +701,38 @@ fn cmd_setup(p: &Paths, quiet: bool) {
             cmd_pair(p, &PairOptions::default());
         }
     }
+}
+
+#[cfg(windows)]
+fn cmd_setup(p: &Paths, quiet: bool) {
+    if p.gateway.join("store/host.sqlite3").exists() {
+        die("setup with an existing gateway store is unavailable on Windows: snapshot recovery is not supported");
+    }
+    let exe = env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
+    let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
+    if service_windows::exists() { die("service already installed; uninstall it before setting up again"); }
+    let vdir = p.versions.join(VERSION).join("bin");
+    mkdir700(&vdir);
+    for name in OWNED_BINS {
+        let file = format!("{name}.exe");
+        stage(&bin.join(&file), &vdir, &file).unwrap_or_else(|e| die(&format!("copy {file}: {e}")));
+    }
+    stage(&exe, &vdir, "reposuite.exe").unwrap_or_else(|e| die(&format!("copy reposuite.exe: {e}")));
+    for dir in [&p.gateway, &p.gateway.join("store"), &p.gateway.join("cloud"), p.socket.parent().unwrap()] { mkdir700(dir); }
+    let staged = vdir.join("reposuite.exe");
+    service_windows::install(&staged).unwrap_or_else(|e| die(&format!("cannot install service: {e}")));
+    let fail = |reason: &str| -> ! {
+        if let Err(e) = service_windows::delete(p) { die(&format!("{reason}; cannot remove service: {e}")); }
+        die(reason)
+    };
+    if let Err(e) = service_windows::start(p) {
+        fail(&format!("cannot start service: {e}"));
+    }
+    if !health_wait(p, true) {
+        fail("service health verification failed");
+    }
+    fs::write(p.root.join("current-version"), VERSION).unwrap_or_else(|e| fail(&format!("cannot record activation: {e}")));
+    if !quiet { ok(&format!("setup complete (v{VERSION})")); }
 }
 
 fn cloud_endpoint(p: &Paths) -> String {
@@ -1099,10 +1158,16 @@ fn cmd_doctor(p: &Paths) -> i32 {
     let mut chk = |name: &str, v: bool| { println!(" {} {name}", if v { " ok " } else { "FAIL" }); if !v { fail = 1; } };
     println!("reposuite doctor  (v{VERSION})");
     println!(" pre-pair:");
+    #[cfg(unix)]
     chk("linux platform", cfg!(target_os = "linux"));
+    #[cfg(windows)]
+    chk("windows platform", true);
     chk("native binaries", pkg_bin_dir().is_some() || installed_bin_dir(p).is_some());
     chk("provider cli (any)", have("codex") || have("devin") || have("opencode"));
+    #[cfg(unix)]
     chk("systemd --user", systemd_ok());
+    #[cfg(windows)]
+    chk("scheduled task installed", service_windows::exists());
     println!(" services:");
     chk("reposuited active", is_active("reposuited"));
     chk("relay API reachable", relay_probe(p).is_some());
@@ -1162,8 +1227,17 @@ fn service_op(verb: &str) {
     cmd_status(&paths());
 }
 #[cfg(windows)]
-fn service_op(_verb: &str) {
-    die("service management not yet supported on Windows");
+fn service_op(verb: &str) {
+    let p = paths();
+    let result = match verb {
+        "start" => service_windows::start(&p),
+        "stop" => service_windows::stop(&p),
+        "restart" => service_windows::stop(&p).and_then(|_| service_windows::start(&p)),
+        _ => unreachable!(),
+    };
+    result.unwrap_or_else(|e| die(&format!("{verb} failed: {e}")));
+    ok(&format!("{verb}: reposuited {}", if verb == "stop" { "stopped" } else { "active" }));
+    cmd_status(&p);
 }
 
 fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
@@ -1172,6 +1246,7 @@ fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
     num(a).cmp(&num(b))
 }
 
+#[cfg(unix)]
 fn cmd_update_apply(p: &Paths) {
     let cur = current_version(p);
     let s = running_sessions(p);
@@ -1192,7 +1267,10 @@ fn cmd_update_apply(p: &Paths) {
     apply_runtime(p, VERSION, &vdir, Activation::Update);
     ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
 }
+#[cfg(windows)]
+fn cmd_update_apply(_p: &Paths) { die("update unavailable on Windows: snapshot recovery is not supported"); }
 
+#[cfg(unix)]
 fn cmd_rollback(p: &Paths) {
     let cur = current_version(p);
     let mut versions: Vec<String> = fs::read_dir(&p.versions).ok().map(|it| it.flatten()
@@ -1208,6 +1286,8 @@ fn cmd_rollback(p: &Paths) {
     apply_runtime(p, &target, &p.versions.join(&target).join("bin"), Activation::Rollback);
     ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
 }
+#[cfg(windows)]
+fn cmd_rollback(_p: &Paths) { die("rollback unavailable on Windows: snapshot recovery is not supported"); }
 
 fn cmd_update_check() {
     let out = Command::new("npm").args(["view", "reposuite", "dist-tags", "--json"]).output()
@@ -1224,6 +1304,7 @@ fn cmd_update_check() {
     }
 }
 
+#[cfg(unix)]
 fn cmd_uninstall(p: &Paths) {
     if systemd_ok() {
         let units = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
@@ -1234,6 +1315,17 @@ fn cmd_uninstall(p: &Paths) {
     if systemd_ok() { let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status(); }
     let _ = fs::remove_file(&p.current);
     ok(&format!("unit + activation removed; state preserved under {}", p.root.display()));
+    println!("  full state removal: reposuite purge-state");
+}
+#[cfg(windows)]
+fn cmd_uninstall(p: &Paths) {
+    service_windows::delete(p).unwrap_or_else(|e| die(&format!("cannot uninstall service: {e}")));
+    match fs::remove_file(p.root.join("current-version")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => die(&format!("cannot remove activation: {e}")),
+    }
+    ok(&format!("task + activation removed; state preserved under {}", p.root.display()));
     println!("  full state removal: reposuite purge-state");
 }
 
@@ -1386,10 +1478,6 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    #[cfg(windows)]
-    if let [verb @ ("start" | "stop" | "restart")] = sub.as_slice() {
-        service_op(verb);
-    }
     let _lock = match sub.as_slice() {
         ["setup", ..] | ["update", "apply"] | ["update-apply" | "rollback" | "start" | "stop" | "restart" | "uninstall" | "purge-state" | "migrate", ..] => {
             #[cfg(unix)]

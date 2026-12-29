@@ -1,5 +1,5 @@
 use super::{Paths, OWNED_BINS};
-use std::{env, io, os::windows::io::AsRawHandle, process::{Child, Command}, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+use std::{env, io, os::windows::{io::AsRawHandle, process::CommandExt}, process::{Child, Command}, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::{Console::{SetConsoleCtrlHandler, CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT}, JobObjects::*}};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -59,12 +59,14 @@ impl Worker {
     }
 }
 pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> {
+    let _lock = super::service_windows::supervisor_lock(p)?;
     STOP.store(false, Ordering::Relaxed);
     if unsafe { SetConsoleCtrlHandler(Some(shutdown), 1) } == 0 { return Err(io::Error::last_os_error()); }
     let exe = env::current_exe()?;
     let bin = exe.parent().unwrap();
     let mut workers = OWNED_BINS.map(|name| {
         let mut command = Command::new(bin.join(format!("{name}.exe")));
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         if private {
             let system_root = env::var_os("SystemRoot");
             command.env_clear().env("HOME", &p.root);

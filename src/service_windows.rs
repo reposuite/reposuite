@@ -1,0 +1,220 @@
+use std::{env, fs, io::{self, Write}, os::windows::{ffi::OsStrExt, io::FromRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree, GENERIC_WRITE}, Security::{Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW}, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, SECURITY_ATTRIBUTES}, Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ}, System::{Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken}, WindowsProgramming::GetUserNameW}};
+use super::{Paths, windows};
+
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() }
+fn username() -> io::Result<String> {
+    let mut buf = [0u16; 257];
+    let mut len = buf.len() as u32;
+    if unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) } == 0 { return Err(io::Error::last_os_error()); }
+    String::from_utf16(&buf[..len as usize - 1]).map_err(io::Error::other)
+}
+fn name() -> io::Result<String> { Ok(format!("RepoSuite Supervisor ({})", username()?)) }
+fn escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
+fn xml(exe: &Path, account: &str) -> io::Result<String> {
+    let exe = exe.to_str().ok_or_else(|| io::Error::other("executable path is not Unicode"))?;
+    Ok(format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{account}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{account}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Hidden>true</Hidden><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>supervise</Arguments></Exec></Actions>
+</Task>"#, account=escape(account), exe=escape(exe)))
+}
+struct Temp(PathBuf);
+impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+fn user_sid() -> io::Result<String> {
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return Err(io::Error::last_os_error()); }
+        let mut len = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+        let result = if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let mut sid = std::ptr::null_mut();
+            if ConvertSidToStringSidW((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid, &mut sid) == 0 { Err(io::Error::last_os_error()) }
+            else {
+                let mut n = 0;
+                while *sid.add(n) != 0 { n += 1; }
+                let result = String::from_utf16(std::slice::from_raw_parts(sid, n)).map_err(io::Error::other);
+                LocalFree(sid.cast());
+                result
+            }
+        };
+        CloseHandle(token);
+        result
+    }
+}
+fn private_xml(contents: &str) -> io::Result<Temp> {
+    let mut sd = std::ptr::null_mut();
+    let sid = user_sid()?;
+    let sddl_string = format!("O:{sid}D:P(A;;FA;;;{sid})");
+    let sddl = wide(std::ffi::OsStr::new(&sddl_string));
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 { return Err(io::Error::last_os_error()); }
+    let attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let result = (|| {
+        for n in 0..100 {
+            let path = env::temp_dir().join(format!("reposuite-task-{}-{n}.xml", std::process::id()));
+            let handle = unsafe { CreateFileW(wide(path.as_os_str()).as_ptr(), GENERIC_WRITE, FILE_SHARE_READ, &attrs, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, std::ptr::null_mut()) };
+            if handle == INVALID_HANDLE_VALUE {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::AlreadyExists { continue; }
+                return Err(e);
+            }
+            let tmp = Temp(path);
+            let mut file = unsafe { fs::File::from_raw_handle(handle) };
+            file.write_all(&[0xff, 0xfe])?;
+            for unit in contents.encode_utf16() { file.write_all(&unit.to_le_bytes())?; }
+            return Ok(tmp);
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create temporary task XML"))
+    })();
+    unsafe { LocalFree(sd); }
+    result
+}
+fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
+    if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed: {}{}", String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
+}
+fn task(action: &str) -> io::Result<()> {
+    let name = name()?;
+    run(&[action.as_ref(), "/TN".as_ref(), name.as_ref()])
+}
+pub fn exists() -> bool { task("/Query").is_ok() }
+pub fn install(exe: &Path) -> io::Result<()> {
+    let account = user_sid()?;
+    let temp = private_xml(&xml(exe, &account)?)?;
+    let name = name()?;
+    run(&["/Create".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()])
+}
+pub fn supervisor_lock(p: &Paths) -> io::Result<fs::File> {
+    fs::create_dir_all(&p.root)?;
+    let path = p.root.join(".supervisor.lock");
+    windows::reject_symlink(&path)?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
+    windows::lock_file(&file, true)?;
+    Ok(file)
+}
+pub fn active(p: &Paths) -> bool {
+    let path = p.root.join(".supervisor.lock");
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    windows::lock_file(&file, true).is_err()
+}
+fn wait(p: &Paths, want: bool) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if active(p) == want { return Ok(()); }
+        if Instant::now() >= deadline { return Err(io::Error::other(if want { "supervisor did not start" } else { "supervisor did not stop" })); }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+pub fn start(p: &Paths) -> io::Result<()> { if !active(p) { task("/Run")?; wait(p, true)?; } Ok(()) }
+pub fn stop(p: &Paths) -> io::Result<()> {
+    if !exists() { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
+    if let Err(e) = task("/End") { if active(p) { return Err(e); } }
+    wait(p, false)
+}
+pub fn delete(p: &Paths) -> io::Result<()> {
+    if !exists() { return Ok(()); }
+    stop(p)?;
+    let name = name()?;
+    run(&["/Delete".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn xml_escapes_values_and_sets_required_options() {
+        let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b").unwrap();
+        for part in ["a &amp; b", "a&lt;b", "<LogonType>InteractiveToken</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>", "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "<Hidden>true</Hidden>", "<Interval>PT1M</Interval>", "<Count>999</Count>"] { assert!(s.contains(part), "missing {part}"); }
+    }
+
+    #[test]
+    fn task_xml_is_owner_private_and_removed() {
+        let file = private_xml("test").unwrap();
+        let path = file.0.clone();
+        let acl = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "$a = Get-Acl -LiteralPath $env:REPOSUITE_TEST_ACL; $o = (New-Object System.Security.Principal.NTAccount($a.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($o -ne $env:REPOSUITE_TEST_SID -or !$a.AreAccessRulesProtected -or $a.Access.Count -ne 1 -or $a.Access[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $o) { exit 1 }"])
+            .env("REPOSUITE_TEST_ACL", &path).env("REPOSUITE_TEST_SID", user_sid().unwrap()).output().unwrap();
+        assert!(acl.status.success(), "{}", String::from_utf8_lossy(&acl.stderr));
+        assert!(path.exists());
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    // Explicit opt-in: this test registers the current user's actual task.
+    #[test]
+    #[ignore]
+    fn scheduled_task_lifecycle() {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
+        let bin = PathBuf::from(env::var_os("REPOSUITE_SERVICE_TEST_BIN").expect("fixture bin required"));
+        let exe = bin.join("reposuite.exe");
+        let p = super::super::paths();
+        assert!(!exists() && !active(&p) && !p.root.join("current-version").exists(), "an installation already exists");
+        struct Cleanup<'a>(&'a Paths);
+        impl Drop for Cleanup<'_> { fn drop(&mut self) { let _ = delete(self.0); } }
+        let _cleanup = Cleanup(&p);
+        let cli = |verb: &str| {
+            let out = Command::new(&exe).arg(verb).output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            print!("{verb} output:\n{stdout}{stderr}");
+            assert!(out.status.success(), "{verb} failed");
+        };
+        for n in super::super::OWNED_BINS { let _ = fs::remove_file(bin.join(format!("{n}.exe.pid"))); }
+        install(&exe).unwrap();
+        assert!(exists());
+        println!("install: task exists");
+        cli("start");
+        let mut handles = Vec::new();
+        let mut pids = Vec::new();
+        for n in super::super::OWNED_BINS {
+            let path = bin.join(format!("{n}.exe.pid"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid: u32 = loop {
+                if let Ok(s) = fs::read_to_string(&path) { if let Ok(pid) = s.parse() { break pid; } }
+                assert!(Instant::now() < deadline, "worker {n} did not start");
+                thread::sleep(Duration::from_millis(100));
+            };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null());
+            handles.push(handle);
+            pids.push(pid);
+            println!("worker {n}: pid {pid}");
+        }
+        assert!(active(&p));
+        cli("status");
+        cli("restart");
+        for handle in handles {
+            assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0, "worker survived stop");
+            unsafe { CloseHandle(handle); }
+        }
+        println!("restart: previous workers exited");
+        let mut restarted = Vec::new();
+        for (n, old_pid) in super::super::OWNED_BINS.into_iter().zip(pids) {
+            let path = bin.join(format!("{n}.exe.pid"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid: u32 = loop {
+                if let Ok(s) = fs::read_to_string(&path) { if let Ok(pid) = s.parse::<u32>() { if pid != old_pid { break pid; } } }
+                assert!(Instant::now() < deadline, "worker {n} did not restart");
+                thread::sleep(Duration::from_millis(100));
+            };
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null());
+            restarted.push(handle);
+        }
+        cli("stop");
+        for handle in restarted {
+            assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0, "worker survived stop");
+            unsafe { CloseHandle(handle); }
+        }
+        println!("stop: both workers exited");
+        assert!(!active(&p));
+        cli("start");
+        cli("uninstall");
+        assert!(!exists() && !active(&p));
+        println!("uninstall: task absent and supervisor stopped");
+    }
+}
