@@ -71,6 +71,17 @@ fn paths() -> Paths {
 }
 fn die(msg: &str) -> ! { eprintln!("reposuite: {msg}"); std::process::exit(1) }
 fn ok(msg: &str) { println!("reposuite: {msg}") }
+fn select_gateway_label(host: Option<std::ffi::OsString>, fallback: Option<std::ffi::OsString>) -> String {
+    [host, fallback].into_iter().flatten().map(|s| s.to_string_lossy().trim().to_string())
+        .find(|s| !s.is_empty()).unwrap_or_else(|| "reposuite".into())
+}
+fn gateway_label() -> String {
+    #[cfg(windows)]
+    let fallback = env::var_os("COMPUTERNAME");
+    #[cfg(not(windows))]
+    let fallback = None;
+    select_gateway_label(hostname::get().ok(), fallback)
+}
 #[cfg(unix)]
 fn mkdir700(p: &Path) {
     if !p.exists() {
@@ -395,7 +406,7 @@ WantedBy=default.target
     config.set_permissions(fs::Permissions::from_mode(0o600))?;
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
-    let host = hostname::get().unwrap_or_default().to_string_lossy().trim().to_string();
+    let host = gateway_label();
     writeln!(config, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}")
 }
 
@@ -912,9 +923,13 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
     let result = (|| {
         file.write_all(&raw)?;
         file.sync_all()?;
+        #[cfg(windows)]
         drop(file);
+        #[cfg(windows)]
+        // The file is flushed and write-through is requested; without directory fsync, rename durability still depends on the filesystem and hardware.
+        swap_windows::move_file(&tmp, &path)?;
+        #[cfg(unix)]
         fs::rename(&tmp, &path)?;
-        // Windows does not support syncing this read-only directory handle.
         #[cfg(unix)]
         fs::File::open(path.parent().unwrap())?.sync_all()?;
         Ok(())
@@ -1713,7 +1728,7 @@ mod portability_tests {
         #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
         #[cfg(windows)] service_windows::write_config(&p).unwrap();
         let config = fs::read_to_string(&p.env_file).unwrap();
-        let host = hostname::get().unwrap().to_string_lossy().trim().to_string();
+        let host = gateway_label();
         assert!(!host.is_empty());
         assert!(config.lines().any(|line| line == format!("REPOSUITE_GATEWAY_LABEL={host}")));
         let existing = b"custom settings\r\n";
@@ -1725,10 +1740,22 @@ mod portability_tests {
         let state = serde_json::json!({"pair_id":"id", "pair_secret":"secret", "pair_server":cloud_endpoint(&p)});
         fs::write(p.gateway.join("cloud/gateway.json"), state.to_string()).unwrap();
         save_pair_attempt(&p, "id", 600).unwrap();
+        let state = serde_json::json!({"pair_id":"id", "pair_secret":"replacement", "pair_server":cloud_endpoint(&p)});
+        fs::write(p.gateway.join("cloud/gateway.json"), state.to_string()).unwrap();
+        save_pair_attempt(&p, "id", 600).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(attempt_path(&p)).unwrap()).unwrap();
         assert_eq!(saved["pair_id"], "id");
-        assert_eq!(saved["pair_secret"], "secret");
+        assert_eq!(saved["pair_secret"], "replacement");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gateway_label_skips_empty_candidates() {
+        assert_eq!(select_gateway_label(Some(" host ".into()), Some("other".into())), "host");
+        assert_eq!(select_gateway_label(None, Some(" computer ".into())), "computer");
+        assert_eq!(select_gateway_label(Some(" \t".into()), Some("computer".into())), "computer");
+        assert_eq!(select_gateway_label(None, None), "reposuite");
+        assert_eq!(select_gateway_label(Some(" ".into()), Some(" ".into())), "reposuite");
     }
 }
 

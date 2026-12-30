@@ -134,7 +134,7 @@ pub fn write_config(p: &Paths) -> io::Result<()> {
     if p.env_file.exists() { return Ok(()); }
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
-    let host = hostname::get().unwrap_or_default().to_string_lossy().trim().to_string();
+    let host = super::gateway_label();
     if wss.contains(['\r', '\n']) || host.contains(['\r', '\n']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid gateway configuration"));
     }
