@@ -1728,8 +1728,10 @@ mod portability_tests {
         #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
         #[cfg(windows)] service_windows::write_config(&p).unwrap();
         let config = fs::read_to_string(&p.env_file).unwrap();
-        let host = gateway_label();
+        let hostname = hostname::get().expect("test requires a usable hostname");
+        let host = hostname.to_string_lossy().trim().to_string();
         assert!(!host.is_empty());
+        assert_ne!(host, "reposuite", "test hostname must differ from the default label");
         assert!(config.lines().any(|line| line == format!("REPOSUITE_GATEWAY_LABEL={host}")));
         let existing = b"custom settings\r\n";
         fs::write(&p.env_file, existing).unwrap();
@@ -1740,6 +1742,9 @@ mod portability_tests {
         let state = serde_json::json!({"pair_id":"id", "pair_secret":"secret", "pair_server":cloud_endpoint(&p)});
         fs::write(p.gateway.join("cloud/gateway.json"), state.to_string()).unwrap();
         save_pair_attempt(&p, "id", 600).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(attempt_path(&p)).unwrap()).unwrap();
+        assert_eq!(saved["pair_id"], "id");
+        assert_eq!(saved["pair_secret"], "secret");
         let state = serde_json::json!({"pair_id":"id", "pair_secret":"replacement", "pair_server":cloud_endpoint(&p)});
         fs::write(p.gateway.join("cloud/gateway.json"), state.to_string()).unwrap();
         save_pair_attempt(&p, "id", 600).unwrap();
