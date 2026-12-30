@@ -395,7 +395,7 @@ WantedBy=default.target
     config.set_permissions(fs::Permissions::from_mode(0o600))?;
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
-    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    let host = hostname::get().unwrap_or_default().to_string_lossy().trim().to_string();
     writeln!(config, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}")
 }
 
@@ -909,8 +909,16 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
     options.write(true).create_new(true);
     #[cfg(unix)] options.mode(0o600);
     let mut file = options.open(&tmp)?;
-    let result = (|| { file.write_all(&raw)?; file.sync_all()?; fs::rename(&tmp, &path)?;
-        fs::File::open(path.parent().unwrap())?.sync_all() })();
+    let result = (|| {
+        file.write_all(&raw)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        // Windows does not support syncing this read-only directory handle.
+        #[cfg(unix)]
+        fs::File::open(path.parent().unwrap())?.sync_all()?;
+        Ok(())
+    })();
     if result.is_err() { let _ = fs::remove_file(&tmp); }
     result
 }
@@ -1684,6 +1692,43 @@ fn main() {
         ["debug", rest @ ..] => std::process::exit(cmd_debug(&p, rest)),
         ["version"] => println!("{VERSION}"),
         _ => println!("reposuite <command>\n\n  setup [--quiet]  install+enable user service (versioned runtime)\n  doctor           readiness checks (pre-pair / services / cloud)\n  pair [--label LABEL] [--key KEY]  browser pairing\n  pair --invite [VALUE|-]  manual invite; - reads one line from stdin (avoids process arguments)\n  pair --initiate TOKEN  approve the request in App\n  pair --cancel    cancel pending pairing\n  pair --reset     abandon local pairing attempt if cancellation cannot be confirmed\n  start|stop|restart|status   service control + state\n  update check     compare installed vs npm channel\n  update apply     activate safely (defers on live/unknown sessions)\n  rollback         re-activate the previous runtime version\n  migrate          idempotent legacy-state migration\n  uninstall        remove unit+activation, preserve state\n  purge-state      remove all owned state roots (explicit)\n  debug <action>   local diagnostics (enabled via debug_mode=true in ~/.reposuite/config.json; local CLI only)"),
+    }
+}
+
+#[cfg(test)]
+mod portability_tests {
+    use super::*;
+
+    #[test]
+    fn setup_preserves_config_and_pair_receipt_is_saved() {
+        let root = env::temp_dir().join(format!("reposuite-portability-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("gateway/cloud")).unwrap();
+        let p = Paths {
+            versions: root.join("versions"), current: root.join("current"),
+            gateway: root.join("gateway"), relay: root.join("relay"),
+            env_file: root.join("gateway.env"), socket: root.join("run/gateway.sock"),
+            units: root.join("units"), root: root.clone(),
+        };
+        #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
+        #[cfg(windows)] service_windows::write_config(&p).unwrap();
+        let config = fs::read_to_string(&p.env_file).unwrap();
+        let host = hostname::get().unwrap().to_string_lossy().trim().to_string();
+        assert!(!host.is_empty());
+        assert!(config.lines().any(|line| line == format!("REPOSUITE_GATEWAY_LABEL={host}")));
+        let existing = b"custom settings\r\n";
+        fs::write(&p.env_file, existing).unwrap();
+        #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
+        #[cfg(windows)] service_windows::write_config(&p).unwrap();
+        assert_eq!(fs::read(&p.env_file).unwrap(), existing);
+
+        let state = serde_json::json!({"pair_id":"id", "pair_secret":"secret", "pair_server":cloud_endpoint(&p)});
+        fs::write(p.gateway.join("cloud/gateway.json"), state.to_string()).unwrap();
+        save_pair_attempt(&p, "id", 600).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(attempt_path(&p)).unwrap()).unwrap();
+        assert_eq!(saved["pair_id"], "id");
+        assert_eq!(saved["pair_secret"], "secret");
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
