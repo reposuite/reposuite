@@ -46,6 +46,9 @@ if gateway:
         assert db.execute("select v from sentinel").fetchone() == (42,)
     else:
         db.execute("CREATE TABLE IF NOT EXISTS fixture (v INTEGER)")
+    if boot and os.getenv("REPOSUITE_TEST_WRITE"):
+        db.execute("INSERT INTO sentinel VALUES (99)")
+        db.commit()
     db.close()
     server = socketserver.UnixStreamServer(sys.argv[5], Handler)
 else:

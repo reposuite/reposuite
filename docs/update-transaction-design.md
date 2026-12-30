@@ -12,10 +12,11 @@ supervisor directly for the private check.
    `versions/.stage-<release>~<id>`, including for a same-release setup. Copy both
    workers and the supervisor. Leave the selected generation, config, service
    definition and all public endpoints alone.
-2. **Staged → Isolated.** Open the selected host.sqlite3 read-only, record
-   SQLite data_version and take a consistent SQLite online backup into a
-   private check directory. This includes committed WAL pages. Keep the same
-   connection for change detection. An empty installation gets an empty
+2. **Staged → Isolated.** Open the existing `host.sqlite3` with write access
+   for the later SQLite lock. Record `PRAGMA data_version` and take an online
+   backup into a private directory, including committed WAL pages. Keep the
+   same connection for change detection through retirement. The installer
+   makes no edits to the source data. An empty installation gets an empty
    private store. The initial source for an installation without a generation
    is gateway/store. Never copy a connector, socket, lock, or Relay home.
 3. **Isolated → Proven.** Run `supervise-check` from the new bin directory.
@@ -39,25 +40,38 @@ supervisor directly for the private check.
 5. **Prepared → Quiescent.** Arm boot recovery before stopping the old
    writers. Publish the shared unit or task XML and any missing config
    via synced temporary files and atomic replacement. Preserve existing
-   configuration. Linux syncs systemd enablement. Windows verifies task
-   registration before disabling the old task. Hold the Windows supervisor
-   lock and exclusive handles to the old worker images through publication.
-   Recheck the source connection after shutdown. The operator must stop
-   any writers outside service management.
-6. **Quiescent → Committed.** Replace the selector and complete the durability
+   configuration. On Linux, pin the unit's `ExecStart` to the candidate's
+   absolute path. Reload systemd and sync enablement before stopping the
+   supervisor. This drains starts using the old definition. New starts run
+   the candidate, which rejects an old selector. Verify that removed legacy
+   services are down. Windows verifies registration before disabling the old
+   task and holds the supervisor lock and exclusive handles to old worker
+   images through publication. Stop independent writers before updating.
+6. **Quiescent → Committed.** With public writes paused, acquire SQLite's
+   writer lock with `BEGIN IMMEDIATE` on the original connection. Recheck
+   `data_version` under that lock. Linux also checks the database device
+   and inode. For an empty installation, verify the database is still
+   absent. Contention or a change aborts the switch and restores the old
+   service. Hold the lock through selector replacement and its durability
    barrier. Linux syncs the parent of `current` after renaming the symlink.
-   Windows moves a flushed `current-version` file with write-through. A
-   visible rename with a failed barrier leaves both generations and the
-   journal intact. Never unwind a visible new selector.
+   Windows moves a flushed `current-version` file with write-through.
+   A failed barrier leaves a visible new selector, both generations and the
+   journal intact for recovery.
 7. **Committed → Serving.** Disarm recovery and clear the journal. Only now
    request public start. A racing Linux supervisor checks the selected
    executable and syncs the selector directory itself before spawning.
    A scheduled candidate encountering a journal must acquire the installer
    lock and complete recovery before taking the supervisor lock. Unselected
    tasks cannot admit workers. After both public health probes pass, persist
-   a `healthy` receipt in the generation before retiring the old task and
-   deleting any superseded generation store. A public start or cleanup
-   failure never rewinds the selector.
+   a `healthy` receipt in the generation before retiring the old task.
+   A public start or cleanup failure never rewinds the selector.
+8. **Serving → Retired.** Obtain an exclusive SQLite lock on the old
+   generation, including in WAL mode, and check the original snapshot
+   version again. If the store is busy or changed, leave it intact and
+   warn the operator. Otherwise rename its directory to `.retired-store`
+   while locked, close SQLite and delete only that directory. A failed
+   rename preserves the original store. Recovery never attempts deletion
+   because it lacks the original connection.
 
 ## Boot recovery
 
@@ -88,8 +102,7 @@ The selected generation contains live data. Uninstall preserves its selector
 as detached state for the next setup. Explicit rollback checks previous
 worker binaries against a new copy of the **latest** store, so it cannot
 silently discard writes or force a schema downgrade. Previous binaries are
-retained for this command. Superseded generation stores can be removed after
-successful public health. There is no installer backup or restore command.
+retained for this command. There is no installer backup or restore command.
 
 ## Crash tests
 
@@ -97,7 +110,14 @@ Run `cargo build --locked` and `python3 tests/crash-update.py` on Linux
 with strace syscall injection. The test traces the order of syncs, kills
 the installer at filesystem and systemctl boundaries, exercises interrupted
 replay, and starts the enabled commands with fixture workers to check both
-APIs. `cargo test --locked --test task_crash -- --nocapture` runs the
+APIs. Set `OLD_REPOSUITE` to a previous Linux CLI to test an upgrade from
+that binary. The race cases delay the selector rename, run the enabled
+command and inject SIGKILL at directory sync or exit. They verify that the
+old writer is blocked, retry row 99 through the selected Gateway, and check
+both APIs and the data after another boot. Separate cases exercise commits
+before the lock and after the switch.
+
+`cargo test --locked --test task_crash -- --nocapture` runs the
 Windows transaction and recovery code against a filesystem scheduler shim
 on Unix. These tests model process death. Native Task Scheduler, real
 systemd boot and storage power loss require separate platform tests.

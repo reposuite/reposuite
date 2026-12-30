@@ -92,7 +92,7 @@ pub(super) fn publish(p: &Paths, slot: &str, tmp: &Path, source: &Source) -> io:
     durable::write(tmp, slot.as_bytes())?;
     let _guard = task::supervisor_lock(p)?;
     let _workers = task::wait_for_workers(p)?;
-    source.unchanged()?;
+    let _writer = source.fence()?;
     windows::move_file(tmp, &p.current)
 }
 

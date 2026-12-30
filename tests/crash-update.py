@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -24,6 +25,11 @@ cd "$HOME/systemd/user/default.target.wants"
 shift
 verb=$1
 shift
+if [ "${PAUSE_AT:-}" = "$verb" ]; then
+  touch "$HOME/request"
+  for i in $(seq 1 500); do test -f "$HOME/ack" && break; sleep .02; done
+  test -f "$HOME/ack" || exit 1
+fi
 case "$verb" in
   is-enabled) test -L "$1.service";;
   is-active) if test -e "$HOME/live-$1"; then echo active; else echo inactive; fi;;
@@ -62,10 +68,15 @@ def db_ok(path, new):
 
 
 def boot_services(root, wants, names, env):
-    # Drop the install-time health shim. Run the actual enabled ExecStarts
-    # and require the selected Gateway and Relay to serve both APIs.
     (root / "gateway.sock").unlink()
     shutil.rmtree(root / "relay/config")
+    with serving(root, wants, names, env):
+        pass
+
+
+@contextmanager
+def serving(root, wants, names, env):
+    # Run the actual enabled ExecStarts and require both APIs.
     env = dict(env, REPOSUITE_TEST_BOOT=str(root))
     children = []
     try:
@@ -81,6 +92,7 @@ def boot_services(root, wants, names, env):
             if (root / "gateway.sock").exists() and (root / "relay/config/relay.json").exists():
                 status = subprocess.check_output([CLI, "status"], env=env, timeout=5)
                 if status.count(b" reachable") == 2:
+                    yield
                     return
             time.sleep(.05)
         raise AssertionError("boot health failed")
@@ -90,7 +102,112 @@ def boot_services(root, wants, names, env):
             child.wait(timeout=10)
 
 
-def run(crash=None, *, legacy=False, replay=None, detached=False, loss=False):
+def rows(path):
+    assert path.is_file()
+    with sqlite3.connect(path) as db:
+        return [r[0] for r in db.execute("SELECT v FROM sentinel ORDER BY rowid")]
+
+
+def wait_for(proc, predicate):
+    for _ in range(1000):
+        if predicate():
+            return
+        assert proc.poll() is None, proc.returncode
+        time.sleep(.01)
+    raise AssertionError("installer did not reach race window")
+
+
+def require_busy(original):
+    with sqlite3.connect(original, timeout=0) as db:
+        try:
+            db.execute("INSERT INTO sentinel VALUES (99)")
+        except sqlite3.OperationalError as error:
+            assert str(error) == "database is locked", error
+        else:
+            raise AssertionError("old store accepted a writer during publication")
+
+
+def race_start(cmd, env, root, wants, old, race):
+    # Run the enabled command exactly as a racing systemd start would.
+    home = root.parent
+    current = root / "current"
+    original = old / "store/host.sqlite3"
+    selected = current / "store/host.sqlite3"
+    request, ack = home / "request", home / "ack"
+    if race == "before":
+        env["PAUSE_AT"] = "stop"
+    elif race in ("retire", "late"):
+        env["PAUSE_AT"] = "restart"
+    with subprocess.Popen([*cmd, CLI, "setup", "--quiet"], env=env) as proc:
+        if race in ("before", "late"):
+            # A commit after the copy, just before the fence or after
+            # publication during public startup, must prevent deletion.
+            wait_for(proc, request.exists)
+            assert (current.resolve() == old) == (race == "before")
+            with sqlite3.connect(original) as db:
+                db.execute("INSERT INTO sentinel VALUES (99)")
+            db.close()
+            ack.touch()
+            assert proc.wait(timeout=10) == (1 if race == "before" else 0)
+            assert (current.resolve() == old) == (race == "before")
+            assert rows(original) == [42, 99]
+            if race == "late":
+                assert (current / "healthy").is_file()
+            print(race, "committed old rows retained", rows(original))
+            if race == "before":
+                del env["PAUSE_AT"]
+                subprocess.run([CLI, "setup", "--quiet"], env=env, check=True, timeout=10)
+                assert current.resolve() != old and rows(selected) == [42, 99]
+                print("retry copied committed rows", rows(selected))
+            return
+
+        env = dict(env, REPOSUITE_TEST_BOOT=str(root), REPOSUITE_TEST_WRITE="99")
+        if race == "dirsync":
+            wait_for(proc, lambda: current.resolve() != old)
+            require_busy(original)
+            assert current.resolve() != old and (root / ".update-pending").exists()
+            assert proc.wait(timeout=10) == 0
+            print("old writer blocked during selector dirsync")
+            return
+
+        wait_for(proc, lambda: any(root.glob(".current-*")))
+        time.sleep(.15)
+        assert (root / ".update-pending").exists() and current.resolve() == old
+        args = shlex.split(re.search(r"ExecStart=(.*)", (wants / "reposuited.service").read_text())[1])
+        print("racing enabled command", args)
+        (root / "gateway.sock").unlink()
+        shutil.rmtree(root / "relay/config")
+        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE) as worker:
+            try:
+                assert worker.wait(timeout=1) == 1
+                assert b"supervisor generation is not active" in worker.stderr.read()
+            finally:
+                worker.terminate()
+        require_busy(original)
+        assert current.resolve() == old and rows(original) == [42]
+        print("old start rejected, old writer blocked", rows(original))
+        if race == "replay":
+            assert proc.wait(timeout=10) == -signal.SIGKILL
+            assert current.resolve() != old and rows(original) == [42]
+            exe = re.search(r'ExecStart="(.*?)" recover-update', (wants / HOOK).read_text())[1]
+            subprocess.run([exe, "recover-update"], env=env, check=True, timeout=10)
+        else:
+            wait_for(proc, request.exists)
+            assert current.resolve() != old
+        # Retry the rejected write via the selected public Gateway.
+        with serving(root, wants, ["reposuited"], env):
+            if race == "retire":
+                ack.touch()
+                assert proc.wait(timeout=10) == -signal.SIGKILL
+                assert (current / "healthy").read_text() == current.resolve().name
+                assert not original.exists()
+            assert rows(selected) == [42, 99]
+            print(race, "selected rows", rows(selected), "both APIs reachable")
+    boot_services(root, wants, ["reposuited"], dict(env, REPOSUITE_TEST_WRITE=""))
+    assert rows(selected) == [42, 99]
+
+
+def run(crash=None, *, legacy=False, replay=None, detached=False, loss=False, race=None, delay=None):
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         home = Path(tmp)
         root = home / "reposuite"
@@ -117,7 +234,7 @@ def run(crash=None, *, legacy=False, replay=None, detached=False, loss=False):
             shutil.copy("tests/fixtures/check-worker.py", pkg / worker)
             (pkg / worker).chmod(0o755)
             shutil.copy(pkg / worker, old / "bin" / worker)
-        shutil.copy(CLI, old / "bin/reposuite")
+        shutil.copy(os.getenv("OLD_REPOSUITE", CLI), old / "bin/reposuite")
         ctl = pkg / "systemctl"
         ctl.write_text(SHIM)
         ctl.chmod(0o755)
@@ -135,6 +252,10 @@ def run(crash=None, *, legacy=False, replay=None, detached=False, loss=False):
                "trace=rename,fsync,unlink,unlinkat,symlink,mkdir,exit_group,copy_file_range,connect"]
         if crash and ":" in crash:
             cmd += ["-e", "inject=" + crash]
+        if race:
+            if delay:
+                cmd += ["-e", "inject=" + delay]
+            return race_start(cmd, env, root, wants, old, race)
         result = subprocess.run([*cmd, CLI, "setup", "--quiet"], env=dict(env, KILL_AT=crash or ""),
                                 capture_output=True, timeout=20)
         lines = trace.read_text().replace(tmp, "").splitlines()
@@ -167,7 +288,7 @@ def run(crash=None, *, legacy=False, replay=None, detached=False, loss=False):
             subprocess.run([exe, "recover-update"], env=env, check=True, timeout=10)
         if new:
             assert (wants / "reposuited.service").exists()
-            assert '/current/bin/reposuite" supervise' in (units / "reposuited.service").read_text()
+            assert f'ExecStart="{current.resolve()}/bin/reposuite" supervise' in (units / "reposuited.service").read_text()
             assert (root / "gateway.env").read_text().startswith("REPOSUITE_CLOUD_WSS=")
             assert (current / "previous").read_text() == old.name
         else:
@@ -198,6 +319,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
 
         switch = index('", "/reposuite/current")')
         assert "</reposuite>" in trace[switch + 1] and trace[switch + 1].startswith("fsync")
+        delay = inject(switch, "delay_enter=2500ms")
+        print("race injections", delay, inject(switch + 1), inject(index("exit_group(")))
+        run(inject(switch + 1), race="replay", delay=delay)
+        run(inject(index("exit_group(")), race="retire", delay=delay)
+        run(race="dirsync", delay=inject(switch + 1, "delay_enter=1500ms"))
+        run(race="before")
+        run(race="late")
         for path in ["bin/reposuite", "bin/reposuite-gateway", "bin/reposuite-relay",
                      "bin", "store/host.sqlite3", "store", "previous"]:
             assert any(line.startswith("fsync") and ".stage-" in line and f"/{path}>" in line
@@ -209,7 +337,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
             assert ".tmp>" in trace[at - 1] and trace[at - 1].startswith("fsync")
             assert trace[at + 1].startswith("fsync")
             assert (at < switch) == (path != "/healthy")
-        assert switch < index("connect(") < index('/healthy")') < index('0.1~1/store>')
+        assert switch < index("connect(") < index('/healthy")') < index('0.1~1/store",') < index('0.1~1/.retired-store>')
         for i, line in enumerate(trace):
             if line.startswith(("rename(", "fsync(", "symlink(", "unlink(", "mkdir(",
                                 "unlinkat(", "copy_file_range(", "connect(", "exit_group(")):

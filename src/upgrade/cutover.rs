@@ -34,7 +34,12 @@ pub fn recover(p: &Paths, boot: bool) -> io::Result<()> {
 }
 
 impl Pending {
-    pub(super) fn commit(&self, p: &Paths, staged: &mut Scratch, reader: Source) -> io::Result<()> {
+    pub(super) fn commit(
+        &self,
+        p: &Paths,
+        staged: &mut Scratch,
+        reader: &Source,
+    ) -> io::Result<()> {
         // The boot hook runs the staged binary. Keep it on any ambiguous
         // outcome, including a visible rename followed by a failed dirsync.
         staged.committed = true;
@@ -43,8 +48,7 @@ impl Pending {
         let result = self
             .service
             .prepare(p, &staged.path)
-            .and_then(|_| publish(p, &self.slot, &tmp, &reader));
-        drop(reader);
+            .and_then(|_| publish(p, &self.slot, &tmp, reader));
         if let Err(e) = result {
             let _ = fs::remove_file(tmp);
             if selector(&p.current)?.as_ref() == Some(&self.slot) {

@@ -3,7 +3,7 @@ mod cutover;
 pub(super) mod durable;
 pub use cutover::recover;
 use cutover::Pending;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -112,7 +112,14 @@ fn data_version(db: &Connection) -> io::Result<i64> {
 
 struct Source {
     path: PathBuf,
-    reader: Option<(Connection, i64)>,
+    reader: Option<SnapshotDb>,
+}
+
+struct SnapshotDb {
+    db: Connection,
+    version: i64,
+    #[cfg(unix)]
+    file: fs::Metadata,
 }
 
 impl Source {
@@ -127,11 +134,15 @@ impl Source {
             }
             return Ok(Self { path, reader: None });
         }
+        #[cfg(unix)]
+        let file = fs::symlink_metadata(&path)?;
         let db = Connection::open_with_flags(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(io::Error::other)?;
+        // Defer on contention instead of extending the service stop.
+        db.busy_timeout(Duration::ZERO).map_err(io::Error::other)?;
         let version = data_version(&db)?;
         let target = dest.join(DB);
         #[cfg(unix)]
@@ -149,20 +160,70 @@ impl Source {
         drop(backup);
         Ok(Self {
             path,
-            reader: Some((db, version)),
+            reader: Some(SnapshotDb {
+                db,
+                version,
+                #[cfg(unix)]
+                file,
+            }),
         })
     }
 
+    // Reserve SQLite's writer slot *before* sampling data_version. A
+    // concurrent commit either precedes this transaction and invalidates
+    // the copy, or cannot happen until the caller drops the guard.
+    fn fence(&self) -> io::Result<Option<Transaction<'_>>> {
+        let guard = self
+            .reader
+            .as_ref()
+            .map(|source| Transaction::new_unchecked(&source.db, TransactionBehavior::Immediate))
+            .transpose()
+            .map_err(io::Error::other)?;
+        self.unchanged()?;
+        Ok(guard)
+    }
+
+    fn retire(self) -> io::Result<()> {
+        // Recheck on the original connection after public health. Never
+        // delete a store changed since backup, even after a successful swap.
+        let Some(source) = &self.reader else {
+            return Err(io::Error::other("missing source database"));
+        };
+        // Exclude other connections even in WAL mode. Detach the directory
+        // under lock, then close SQLite before deleting the files. If the
+        // filesystem refuses the rename, leave the store in place.
+        source
+            .db
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+            .map_err(io::Error::other)?;
+        self.unchanged()?;
+        let dir = self.path.parent().unwrap();
+        let retired = dir.with_file_name(".retired-store");
+        fs::rename(dir, &retired)?;
+        drop(self);
+        fs::remove_dir_all(retired)
+    }
+
     fn unchanged(&self) -> io::Result<()> {
-        let exists = self.path.try_exists()?;
         let same = match &self.reader {
-            Some((db, version)) => exists && data_version(db)? == *version,
-            None => !exists,
+            Some(source) => {
+                let file = fs::symlink_metadata(&self.path)?;
+                if !file.is_file() {
+                    return Err(io::Error::other("invalid gateway database"));
+                }
+                // Unix allows replacing an open file under our connection.
+                #[cfg(unix)]
+                if file.dev() != source.file.dev() || file.ino() != source.file.ino() {
+                    return Err(io::Error::other("gateway database replaced"));
+                }
+                data_version(&source.db)? == source.version
+            }
+            None => !self.path.try_exists()?,
         };
         if same {
             Ok(())
         } else {
-            Err(io::Error::other("gateway changed during readiness, retry"))
+            Err(io::Error::other("gateway changed since snapshot"))
         }
     }
 }
@@ -333,13 +394,13 @@ pub fn apply(p: &Paths, bin: &Path, version: &str, setup: bool) -> io::Result<()
     durable::sync_dirs(&p.root)?;
 
     let pending = Pending { slot, service };
-    pending.commit(p, &mut staged, reader)?;
+    pending.commit(p, &mut staged, &reader)?;
     if reinstall && previous.is_some() {
         durable::remove(&p.root.join("detached"))?;
     }
     pending.admit(p)?;
     if generated {
-        if let Err(e) = fs::remove_dir_all(&source) {
+        if let Err(e) = reader.retire() {
             eprintln!(
                 "reposuite: cannot remove superseded {}: {e}",
                 source.display()
@@ -353,7 +414,7 @@ pub fn apply(p: &Paths, bin: &Path, version: &str, setup: bool) -> io::Result<()
 fn publish(p: &Paths, slot: &str, tmp: &Path, source: &Source) -> io::Result<()> {
     std::os::unix::fs::symlink(p.versions.join(slot).canonicalize()?, tmp)?;
     durable::sync_dir(&p.root)?;
-    source.unchanged()?;
+    let _writer = source.fence()?;
     fs::rename(tmp, &p.current)?;
     confirm(p, slot)
 }
@@ -412,6 +473,7 @@ RestartSec=3
         std::os::unix::fs::symlink(format!("../{RECOVERY}"), wants.join(RECOVERY))?;
         durable::sync_dirs(&wants)?;
 
+        let mut removed = Vec::new();
         for old in OLD_UNITS {
             let path = p.units.join(old);
             if path.try_exists()? {
@@ -419,10 +481,32 @@ RestartSec=3
                     return Err(io::Error::other("cannot retire old user service"));
                 }
                 durable::remove(&path)?;
+                removed.push(old);
             }
         }
-        if p.units.join(OWNED_UNITS[0]).try_exists()? && !svc("stop", &OWNED_UNITS) {
+        // Pin ExecStart to the candidate, never to current: public_store
+        // rejects it until the selector points to it. Reload *before*
+        // stopping so the stop also drains starts using the old definition.
+        write_unit(p, &generation.join("bin"))?;
+        if !svc("daemon-reload", &[]) || !svc("enable", &["reposuited"]) {
+            return Err(io::Error::other("cannot enable supervisor"));
+        }
+        durable::sync_dirs(&wants)?;
+        if !svc("stop", &OWNED_UNITS) {
             return Err(io::Error::other("cannot stop previous supervisor"));
+        }
+        // A legacy start could have slipped between disable --now and
+        // reload. Its definition is gone now. Fail closed if still live.
+        for old in removed {
+            let status = Command::new("systemctl")
+                .args(["--user", "is-active", old])
+                .output()?;
+            if !matches!(
+                String::from_utf8_lossy(&status.stdout).trim(),
+                "inactive" | "failed"
+            ) {
+                return Err(io::Error::other("legacy service did not stop"));
+            }
         }
         let orphans = owned_pids(p);
         if !orphans.is_empty() {
@@ -431,11 +515,7 @@ RestartSec=3
                 return Err(io::Error::other("could not terminate orphan processes"));
             }
         }
-        write_unit(p, &p.current.join("bin"))?;
-        if !svc("daemon-reload", &[]) || !svc("enable", &["reposuited"]) {
-            return Err(io::Error::other("cannot enable supervisor"));
-        }
-        durable::sync_dirs(&wants)
+        Ok(())
     }
 
     fn restore(&self, p: &Paths, boot: bool) -> io::Result<()> {
@@ -467,15 +547,17 @@ mod tests {
     fn committed_wal_pages_are_copied_and_late_writes_invalidate_cutover() {
         let dir =
             Scratch::new(env::temp_dir().join(format!("snapshot-{}", std::process::id()))).unwrap();
-        let dest = dir.path.join("store");
+        let original = dir.path.join("store");
+        let dest = dir.path.join("copy");
+        create_private_dir(&original).unwrap();
         create_private_dir(&dest).unwrap();
-        let live = Connection::open(dir.path.join(DB)).unwrap();
+        let live = Connection::open(original.join(DB)).unwrap();
         live.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
             CREATE TABLE edits (rev INTEGER); INSERT INTO edits VALUES (1);",
         )
         .unwrap();
-        let source = Source::copy(&dir.path, &dest, true).unwrap();
+        let source = Source::copy(&original, &dest, true).unwrap();
         let copy = Connection::open(dest.join(DB)).unwrap();
         let revision = |db: &Connection| {
             db.query_row("SELECT rev FROM edits", [], |r| r.get::<_, i64>(0))
@@ -485,10 +567,74 @@ mod tests {
         copy.execute_batch("UPDATE edits SET rev=2").unwrap();
         source.unchanged().unwrap();
         assert_eq!(revision(&live), 1);
+        live.busy_timeout(Duration::ZERO).unwrap();
+        let guard = source.fence().unwrap();
+        let busy = live.execute_batch("UPDATE edits SET rev=3").unwrap_err();
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        drop(guard);
         live.execute_batch("UPDATE edits SET rev=3").unwrap();
-        assert!(source.unchanged().is_err());
+        assert!(source.fence().is_err());
         assert_eq!(revision(&live), 3);
         assert_eq!(revision(&copy), 2);
+        drop(live);
+        assert!(source.retire().is_err());
+        assert_eq!(revision(&Connection::open(original.join(DB)).unwrap()), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_requires_an_idle_unchanged_wal_store() {
+        let dir =
+            Scratch::new(env::temp_dir().join(format!("retire-{}", std::process::id()))).unwrap();
+        let original = dir.path.join("store");
+        let dest = dir.path.join("copy");
+        create_private_dir(&original).unwrap();
+        create_private_dir(&dest).unwrap();
+        let live = Connection::open(original.join(DB)).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE edits (rev INTEGER)")
+            .unwrap();
+        let source = Source::copy(&original, &dest, true).unwrap();
+        live.execute_batch("BEGIN IMMEDIATE; INSERT INTO edits VALUES (99)")
+            .unwrap();
+        assert!(source.retire().is_err());
+        live.execute_batch("COMMIT").unwrap();
+        drop(live);
+        fs::remove_file(dest.join(DB)).unwrap();
+        let source = Source::copy(&original, &dest, true).unwrap();
+        drop(source.fence().unwrap());
+        source.retire().unwrap();
+        assert!(!original.exists());
+        let copy = Connection::open(dest.join(DB)).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT rev FROM edits", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            99
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_cannot_delete_a_replacement_database() {
+        let dir =
+            Scratch::new(env::temp_dir().join(format!("replace-{}", std::process::id()))).unwrap();
+        let original = dir.path.join("store");
+        let dest = dir.path.join("copy");
+        create_private_dir(&original).unwrap();
+        create_private_dir(&dest).unwrap();
+        let path = original.join(DB);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE edits (rev INTEGER)")
+            .unwrap();
+        let source = Source::copy(&original, &dest, true).unwrap();
+        fs::rename(&path, dir.path.join("old")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert!(source.fence().is_err());
+        assert!(source.retire().is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
     }
 
     #[test]

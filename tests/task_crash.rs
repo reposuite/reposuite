@@ -28,7 +28,7 @@ struct Scratch {
 }
 struct Source;
 impl Source {
-    fn unchanged(&self) -> io::Result<()> {
+    fn fence(&self) -> io::Result<()> {
         hit("source check");
         Ok(())
     }
@@ -173,7 +173,7 @@ fn task_crash() {
                 service,
                 slot: "candidate".into(),
             };
-            tx.commit(&p, &mut staged, Source).unwrap();
+            tx.commit(&p, &mut staged, &Source).unwrap();
             tx.admit(&p).unwrap();
         } else if scheduled::scheduled_start(&p).unwrap() {
             assert_eq!(

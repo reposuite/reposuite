@@ -17,11 +17,19 @@ copy and the candidate's migration work. If the check fails, the old runtime
 and store remain selected. If the store changes during the check, retry when
 the service is idle.
 
-After readiness the installer briefly stops the service, rechecks the database
-and switches the binaries and proven store together. If the CLI reports a
-**committed** generation, check `reposuite status` and `reposuite doctor`.
+After readiness, **writes pause briefly** while the installer stops the old
+service, locks and rechecks the source database, switches generations and
+starts the selected service. Retry requests that failed during this pause.
+If the database changed before the switch, the installer restores the
+previous runtime. Retry the update when idle.
+
+If the CLI reports a **committed** generation, check `reposuite status` and
+`reposuite doctor`.
 Repair that generation before resuming work. A public client may already have
 written data. On Linux inspect `journalctl --user -u reposuited.service`.
+If the CLI warns that the superseded store changed, preserve the reported
+directory. Writes to that old store after the switch are not merged into
+the selected store.
 
 If the installer is interrupted during the switch, the next user service
 startup or Windows boot or logon trigger recovers the selected runtime.
