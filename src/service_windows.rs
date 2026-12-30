@@ -85,40 +85,6 @@ fn create_directory(path: &Path, system: bool) -> io::Result<()> {
     unsafe { LocalFree(sd); }
     result
 }
-pub(super) fn check_private(file: &fs::File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Security::{Authorization::{GetSecurityInfo, SE_FILE_OBJECT}, ACL, ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, GetAce};
-    unsafe {
-        let mut owner = std::ptr::null_mut();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut sd = std::ptr::null_mut();
-        let status = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd);
-        if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
-        let result = (|| {
-            if owner.is_null() || dacl.is_null() { return Err(io::Error::other("unsafe owner or DACL")); }
-            let mut sid = std::ptr::null_mut();
-            if ConvertSidToStringSidW(owner, &mut sid) == 0 { return Err(io::Error::last_os_error()); }
-            let mut n = 0;
-            while *sid.add(n) != 0 { n += 1; }
-            let actual = String::from_utf16(std::slice::from_raw_parts(sid, n)).map_err(io::Error::other);
-            LocalFree(sid.cast());
-            if actual? != user_sid()? { return Err(io::Error::other("unsafe owner or DACL")); }
-            for i in 0..u32::from((*dacl).AceCount) {
-                let mut ace = std::ptr::null_mut();
-                if GetAce(dacl, i, &mut ace) == 0 { return Err(io::Error::last_os_error()); }
-                let ace = &*(ace as *const ACCESS_ALLOWED_ACE);
-                // Accept only ordinary allow entries for the owner; reject unfamiliar ACE types.
-                if ace.Header.AceType != 0 || windows_sys::Win32::Security::EqualSid((&ace.SidStart as *const u32).cast_mut().cast(), owner) == 0 {
-                    return Err(io::Error::other("unsafe owner or DACL"));
-                }
-            }
-            Ok(())
-        })();
-        LocalFree(sd);
-        result
-    }
-}
 fn private_xml(contents: &str) -> io::Result<Temp> {
     for n in 0..100 {
         let path = env::temp_dir().join(format!("reposuite-task-{}-{n}.xml", std::process::id()));
@@ -135,9 +101,10 @@ fn private_xml(contents: &str) -> io::Result<Temp> {
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create temporary task XML"))
 }
-pub fn write_config(p: &Paths) -> io::Result<()> {
+// True only when this transaction created the file.
+pub fn write_config(p: &Paths) -> io::Result<bool> {
     windows::reject_symlink(&p.env_file)?;
-    if p.env_file.exists() { return Ok(()); }
+    if p.env_file.exists() { return Ok(false); }
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = super::gateway_label();
@@ -146,7 +113,7 @@ pub fn write_config(p: &Paths) -> io::Result<()> {
     }
     let mut file = match create_private_file(&p.env_file) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e),
     };
     if let Err(e) = writeln!(file, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}") {
@@ -154,7 +121,7 @@ pub fn write_config(p: &Paths) -> io::Result<()> {
         let _ = fs::remove_file(&p.env_file);
         return Err(e);
     }
-    Ok(())
+    Ok(true)
 }
 pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
     windows::reject_symlink(&p.env_file)?;
@@ -177,9 +144,17 @@ fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
 fn task_named(action: &str, name: &str) -> io::Result<()> {
     run(&[action.as_ref(), "/TN".as_ref(), name.as_ref()])
 }
-fn marker() -> PathBuf { super::paths().root.join("service-task") }
+fn marker() -> io::Result<PathBuf> {
+    let p = super::paths();
+    if let Some(slot) = super::upgrade::selector(&p.current)?.filter(|s| s.contains('~')) {
+        Ok(p.versions.join(slot).join("service-task"))
+    } else {
+        Ok(p.root.join("service-task"))
+    }
+}
 pub fn current_name() -> io::Result<String> {
-    match fs::read_to_string(marker()) {
+    let path = marker()?;
+    match fs::read_to_string(&path) {
         Ok(s) => {
             let prefix = format!("{} - ", name()?);
             if !s.starts_with(&prefix) || s.len() == prefix.len() || !s[prefix.len()..].chars().all(|c| c.is_ascii_digit() || c == '-') {
@@ -187,7 +162,7 @@ pub fn current_name() -> io::Result<String> {
             }
             Ok(s)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => name(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && path == super::paths().root.join("service-task") => name(),
         Err(e) => Err(e),
     }
 }
@@ -197,11 +172,9 @@ fn fresh_name() -> io::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
     Ok(format!("{} - {}-{now}", name()?, std::process::id()))
 }
-fn register(name: &str, exe: &Path, args: &str, mode: Mode, enabled: bool, replace: bool) -> io::Result<()> {
+fn register(name: &str, exe: &Path, args: &str, mode: Mode, enabled: bool) -> io::Result<()> {
     let temp = private_xml(&xml(exe, &user_sid()?, args, mode, enabled)?)?;
-    // Initial registration never uses /F; replacement is only for the staged candidate.
-    if replace { run(&["/Create".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()]) }
-    else { run(&["/Create".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()]) }
+    run(&["/Create".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()])
 }
 pub fn remove_named(name: &str) -> io::Result<()> {
     run(&["/Delete".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref()])
@@ -223,7 +196,7 @@ fn boot_capable() -> io::Result<bool> {
     if !admin_token()? { return Ok(false); }
     let probe = fresh_name()?;
     let exe = env::current_exe()?;
-    if register(&probe, &exe, "version", Mode::Boot, false, false).is_err() { return Ok(false); }
+    if register(&probe, &exe, "version", Mode::Boot, false).is_err() { return Ok(false); }
     let result: io::Result<bool> = (|| {
         task_named("/Run", &probe)?;
         let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $deadline=(Get-Date).AddSeconds(15); do { $t=Get-ScheduledTask -TaskName $env:REPOSUITE_PROBE; $i=Get-ScheduledTaskInfo -TaskName $env:REPOSUITE_PROBE; if ($i.LastRunTime.Year -gt 2000 -and $t.State -ne 'Running' -and $t.State -ne 'Queued') { if ($i.LastTaskResult -eq 0) { exit 0 } else { exit 1 } }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $deadline); exit 1"])
@@ -233,54 +206,17 @@ fn boot_capable() -> io::Result<bool> {
     remove_named(&probe).map_err(|e| io::Error::other(format!("cannot remove preflight task {probe}: {e}")))?;
     Ok(result.unwrap_or(false))
 }
-pub fn prepare(exe: &Path, args: &str) -> io::Result<(String, Mode)> {
+// Register only after private health. Even a racing logon/boot trigger
+// cannot admit the task until public_store verifies its selected generation.
+pub fn prepare(exe: &Path) -> io::Result<String> {
     let mode = if boot_capable()? { Mode::Boot } else { Mode::Logon };
-    Ok((prepare_mode(exe, args, mode)?, mode))
-}
-pub fn prepare_mode(exe: &Path, args: &str, mode: Mode) -> io::Result<String> {
     let candidate = fresh_name()?;
-    register(&candidate, exe, args, mode, false, false)?;
+    register(&candidate, exe, "supervise", mode, true)?;
     Ok(candidate)
 }
-// Keep the ordering in one place so failures can be tested without changing a
-// real installation. Cleanup is restricted to newly registered task names.
-pub fn stage_before_stop<P, C, S, R>(gated: bool, had_task: bool, prepare: P, check: C, stop: S, remove: R) -> Result<(String, Mode, Option<String>), String>
-where P: FnOnce() -> io::Result<(String, Mode)>, C: FnOnce(Mode) -> io::Result<String>,
-      S: FnOnce() -> io::Result<()>, R: Fn(&str) -> io::Result<()> {
-    let (candidate, mode) = prepare().map_err(|e| format!("cannot register new service: {e}; previous task untouched"))?;
-    let readiness = if gated {
-        match check(mode) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                let cleanup = remove(&candidate);
-                return Err(format!("cannot register readiness task: {e}; previous task untouched; candidate cleanup: {cleanup:?}"));
-            }
-        }
-    } else { None };
-    if had_task {
-        if let Err(e) = stop() {
-            let cleanup = remove(&candidate);
-            let check_cleanup = readiness.as_ref().map(|t| remove(t));
-            return Err(format!("cannot stop previous service: {e}; previous task retained; candidate cleanup: {cleanup:?}; readiness cleanup: {check_cleanup:?}"));
-        }
-    }
-    Ok((candidate, mode, readiness))
-}
-pub fn cleanup_candidates<S, R>(candidate: &str, readiness: Option<&str>, check_running: bool, candidate_running: bool, stop: S, remove: R) -> io::Result<()>
-where S: Fn(&str, bool) -> io::Result<()>, R: Fn(&str) -> io::Result<()> {
-    if check_running {
-        let name = readiness.ok_or_else(|| io::Error::other("running readiness task is unknown"))?;
-        stop(name, true)?;
-    }
-    if candidate_running { stop(candidate, false)?; }
-    if let Some(name) = readiness { remove(name)?; }
-    remove(candidate)
-}
-// Only the newly created candidate may be overwritten; its trigger is kept
-// disabled until readiness succeeds, so an interrupted staging step cannot
-// start an uncommitted runtime at boot or logon.
-pub fn publish(candidate: &str, exe: &Path, mode: Mode) -> io::Result<()> {
-    register(candidate, exe, "supervise", mode, true, true)
+pub fn enable(name: &str, enabled: bool) -> io::Result<()> {
+    let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
+    run(&["/Change".as_ref(), "/TN".as_ref(), name.as_ref(), flag.as_ref()])
 }
 pub fn mode_for(name: &str) -> io::Result<Mode> {
     let output = Command::new("schtasks.exe").args(["/Query", "/TN", name, "/XML"]).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
@@ -293,18 +229,13 @@ pub fn mode_for(name: &str) -> io::Result<Mode> {
     else { Err(io::Error::other("unrecognized service task mode")) }
 }
 pub fn mode() -> io::Result<Mode> { mode_for(&current_name()?) }
-pub fn commit(candidate: &str) -> io::Result<()> {
-    let tmp = marker().with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = create_private_file(&tmp)?;
-    let result = (|| { file.write_all(candidate.as_bytes())?; file.sync_all()?; drop(file); super::swap_windows::move_file(&tmp, &marker()) })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
-    result
-}
 #[cfg(test)]
 fn install(exe: &Path) -> io::Result<()> {
-    let (candidate, mode) = prepare(exe, "supervise")?;
-    if let Err(e) = publish(&candidate, exe, mode) { let _ = remove_named(&candidate); return Err(e); }
-    if let Err(e) = commit(&candidate) { let _ = remove_named(&candidate); return Err(e); }
+    let candidate = prepare(exe)?;
+    if let Err(e) = fs::write(marker()?, &candidate) {
+        let _ = remove_named(&candidate);
+        return Err(e);
+    }
     Ok(())
 }
 pub fn supervisor_lock(p: &Paths) -> io::Result<fs::File> {
@@ -342,7 +273,7 @@ pub fn delete(p: &Paths) -> io::Result<()> {
     if !exists() { return Ok(()); }
     stop(p)?;
     remove_named(&current_name()?)?;
-    match fs::remove_file(marker()) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
+    match fs::remove_file(marker()?) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
 }
 
 #[cfg(test)]
@@ -358,57 +289,6 @@ mod tests {
         assert!(logon.contains("<Enabled>false</Enabled>"));
         assert!(logon.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(!logon.contains("<BootTrigger>"));
-    }
-
-    #[test]
-    fn registration_failures_never_stop_or_remove_the_previous_task() {
-        use std::cell::RefCell;
-        let events = RefCell::new(Vec::new());
-        let fail = || io::Error::other("injected failure");
-        let result = stage_before_stop(true, true,
-            || { events.borrow_mut().push("register candidate"); Err(fail()) },
-            |_| { events.borrow_mut().push("register check"); Ok("check".into()) },
-            || { events.borrow_mut().push("stop old"); Ok(()) },
-            |_| { events.borrow_mut().push("remove"); Ok(()) });
-        assert!(result.is_err());
-        assert_eq!(*events.borrow(), ["register candidate"]);
-        events.borrow_mut().clear();
-        let result = stage_before_stop(true, true,
-            || { events.borrow_mut().push("register candidate"); Ok(("candidate".into(), Mode::Logon)) },
-            |_| { events.borrow_mut().push("register check"); Err(fail()) },
-            || { events.borrow_mut().push("stop old"); Ok(()) },
-            |name| { assert_eq!(name, "candidate"); events.borrow_mut().push("remove candidate"); Ok(()) });
-        assert!(result.is_err());
-        assert_eq!(*events.borrow(), ["register candidate", "register check", "remove candidate"]);
-    }
-
-    #[test]
-    fn stop_follows_both_registrations_and_failure_cleans_only_candidates() {
-        use std::cell::RefCell;
-        let events = RefCell::new(Vec::new());
-        let result = stage_before_stop(true, true,
-            || { events.borrow_mut().push("candidate".to_owned()); Ok(("new".into(), Mode::Boot)) },
-            |mode| { assert_eq!(mode, Mode::Boot); events.borrow_mut().push("check".to_owned()); Ok("check-task".into()) },
-            || { events.borrow_mut().push("stop".to_owned()); Err(io::Error::other("injected")) },
-            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) });
-        assert!(result.is_err());
-        assert_eq!(*events.borrow(), ["candidate", "check", "stop", "remove new", "remove check-task"]);
-    }
-
-    #[test]
-    fn recovery_never_stops_or_removes_the_old_task() {
-        use std::cell::RefCell;
-        let events = RefCell::new(Vec::new());
-        cleanup_candidates("new", Some("check"), true, true,
-            |name, private| { events.borrow_mut().push(format!("stop {name} {private}")); Ok(()) },
-            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) }).unwrap();
-        assert_eq!(*events.borrow(), ["stop check true", "stop new false", "remove check", "remove new"]);
-        events.borrow_mut().clear();
-        let result = cleanup_candidates("new", Some("check"), true, true,
-            |name, _| { events.borrow_mut().push(format!("stop {name}")); Err(io::Error::other("injected")) },
-            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) });
-        assert!(result.is_err());
-        assert_eq!(*events.borrow(), ["stop check"]);
     }
 
     #[test]

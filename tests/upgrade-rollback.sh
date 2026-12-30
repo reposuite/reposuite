@@ -32,25 +32,34 @@ original=$(identity)
 [[ $(schema "$db") == 3 && -n $original ]]
 sqlite3 -readonly "$db" '.dump' > "$root/original.sql"
 fail_before_admission() {
+    local pid
+    pid=$(systemctl --user show reposuited.service -p MainPID --value)
+    [[ $pid -gt 0 ]]
     if REPOSUITE_FAULT_INJECT=before-admission "$rc" "$@" > "$root/check.log" 2>&1; then exit 1; fi
     cat "$root/check.log"
     grep -q 'injected before admission' "$root/check.log"
-    grep -q 'previous runtime restored' "$root/check.log"
+    [[ $(systemctl --user show reposuited.service -p MainPID --value) == "$pid" ]]
+    kill -0 "$pid"
 }
 fail_before_admission update apply
 ready
 [[ $(readlink "$root/current") == "$old" && $(schema "$db") == 3 ]]
-[[ $(schema "$gateway"/failed-*/host.sqlite3) == 15 ]]
+[[ ! -e $gateway/store.v3-backup ]]
+! compgen -G "$root/.check-*"
 diff "$root/original.sql" <(sqlite3 -readonly "$db" '.dump')
 "$rc" update apply
 ready
-[[ $(schema "$db") == 15 && $(identity) == "$original" ]]
-[[ $(schema "$gateway/store.v3-backup/host.sqlite3") == 3 ]]
+[[ $(schema "$db") == 3 ]]
+db=$root/current/store/host.sqlite3
+[[ $(schema "$db") -ge 15 && $(identity) == "$original" ]]
+schema_after=$(schema "$db")
+active=$(readlink "$root/current")
 # Simulate a committed domain edit after admission.
 sqlite3 "$db" "update rsg_entity_index set current_rev=42 where project_uid='p';"
 edited=$(identity)
 [[ $edited != "$original" ]]
-# A later failed check must never consume a retained v3 snapshot.
+# A failed same-release setup must leave the new live generation untouched.
 fail_before_admission setup --quiet
 ready
-[[ $(schema "$db") == 15 && $(identity) == "$edited" ]]
+[[ $(readlink "$root/current") == "$active" ]]
+[[ $(schema "$db") == "$schema_after" && $(identity) == "$edited" ]]

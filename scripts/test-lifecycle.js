@@ -83,7 +83,10 @@ esac
 function pkgBin(t) {
   // the "new package" binaries the CLI copies from
   const d = path.join(t, 'pkgbin'); fs.mkdirSync(d, { recursive: true });
-  for (const b of ['reposuite-gateway', 'reposuite-relay']) fs.writeFileSync(path.join(d, b), 'new', { mode: 0o755 });
+  for (const b of ['reposuite-gateway', 'reposuite-relay']) {
+    fs.copyFileSync(path.join(__dirname, '../tests/fixtures/check-worker.py'), path.join(d,b));
+    fs.chmodSync(path.join(d,b), 0o755);
+  }
   // platform-package layout the CLI discovers
   const plat = path.join(t, 'node_modules', '@reposuite', 'linux-x64', 'bin');
   fs.mkdirSync(plat, { recursive: true });
@@ -197,7 +200,8 @@ verb="$1"; shift
 case "$verb" in
   daemon-reload|list-units|enable) exit 0;;
   is-active) echo active; exit 0;;
-  disable|is-enabled) exit 0;;
+  is-enabled) exit 0;;
+  disable) exit 1;;
   *) exit 1;;
 esac
 `, { mode: 0o755 });
@@ -208,18 +212,35 @@ esac
     fs.rmSync(t, { recursive: true, force: true });
   }
 
+  // A lost public start reply is after the swap. Never rewind admitted state.
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const {env, paths} = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    seedRelayHealth(paths, port);
+    const r = run(t, {...env, FAKE_SYSTEMCTL_FAIL:'restart'}, ['update', 'apply']);
+    chk('public failure reports committed generation', r.status === 1 && /committed .*public service/.test(r.stderr));
+    chk('public failure keeps proven store and binaries selected',
+      fs.existsSync(path.join(paths.current, 'store', 'host.sqlite3')) &&
+      fs.existsSync(path.join(paths.current, 'bin', 'reposuite')));
+    fs.rmSync(t, {recursive:true, force:true});
+  }
+
   // ---------- case 4: rollback failure restores the still-current version ----------
   {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
     const { env, paths } = setupEnv(t, '0.0.2');
     seedRelayHealth(paths, port);
+    fs.writeFileSync(path.join(paths.current, 'previous'), '0.0.1');
     // older version 0.0.1 present as rollback target
     const vOld = path.join(paths.data, 'reposuite', 'versions', '0.0.1', 'bin');
     fs.mkdirSync(vOld, { recursive: true });
     for (const b of ['reposuite-gateway', 'reposuite-relay']) fs.writeFileSync(path.join(vOld, b), 'old', { mode: 0o755 });
     pkgBin(t);
+    for (const b of ['reposuite-gateway', 'reposuite-relay'])
+      fs.copyFileSync(path.join(env.REPOSUITE_BIN, b), path.join(vOld,b));
     const r = run(t, { ...env, REPOSUITE_FAULT_INJECT: 'start' }, ['rollback']);
-    chk('rollback injected failure exits nonzero', r.status !== 0);
+    chk('rollback injected failure exits nonzero', r.status !== 0 && /injected service failure/.test(r.stderr));
     chk('rollback failure keeps current version', path.basename(fs.readlinkSync(paths.current)) === '0.0.2');
     fs.rmSync(t, { recursive: true, force: true });
   }
@@ -284,15 +305,30 @@ esac
     for (const input of ['Y\n', '\n']) {
       const yes = tty(input);
       chk('TTY ' + (input.trim() || 'default') + ' enters pair flow', yes.status === 1 &&
-        yes.stdout.includes(prompt) && yes.stdout.includes('fixture pair reached'));
+        yes.stdout.includes(prompt) && yes.stdout.includes('cannot start browser pairing: gateway HTTP 403'));
     }
     fs.writeFileSync(path.join(env.HOME, '.damage-once'), 'damaged', {mode: 0o600});
     const failed = run(t, {...env, REPOSUITE_FAULT_INJECT:'start'}, ['setup']);
-    chk('failed setup restores damaged config from snapshot', failed.status === 1 && fs.readFileSync(config, 'utf8') === original);
+    chk('failed setup never restarts or damages config', failed.status === 1 &&
+      fs.existsSync(path.join(env.HOME, '.damage-once')) && fs.readFileSync(config, 'utf8') === original);
     const offline = run(t, {...env, FAKE_SYSTEMCTL_FAIL:'list-units'}, ['setup']);
     chk('offline staging never claims completion', offline.status === 1 &&
-      /staged only/.test(offline.stderr) && !/setup complete|Y\/n/.test(offline.stdout));
+      /activation skipped/.test(offline.stderr) && !/setup complete|Y\/n/.test(offline.stdout));
     fs.rmSync(t, { recursive: true, force: true });
+  }
+
+  // Reject a healthy candidate claiming cloud admission, before touching systemd.
+  {
+    const t = fs.mkdtempSync(path.join(os.tmpdir(), 'rslife-'));
+    const {env, paths} = setupEnv(t, '0.0.1');
+    pkgBin(t);
+    seedRelayHealth(paths, port);
+    const file = path.join(env.REPOSUITE_BIN, 'reposuite-gateway');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"enabled": False', '"enabled": True'));
+    const r = run(t, env, ['update', 'apply']);
+    chk('cloud enabled during private check fails closed', r.status === 1 &&
+      /transport is not fenced/.test(r.stderr) && !fs.existsSync(path.join(env.HOME, '.calls')));
+    fs.rmSync(t, {recursive:true, force:true});
   }
 
   // ---------- case 7: orphan daemons from a partial install are reaped before restart ----------
@@ -344,8 +380,8 @@ esac
     const staged = path.join(paths.data, 'reposuite', 'versions', ver, 'bin');
     fs.mkdirSync(staged, { recursive: true });
     fs.writeFileSync(path.join(staged, 'reposuite-gateway'), 'do not replace');
-    const r = run(t, env, ['update-apply']);
-    chk('existing version refuses overwrite', r.status !== 0 && /without overwriting/.test(r.stderr + r.stdout));
+    const r = run(t, {...env, REPOSUITE_FAULT_INJECT:'before-admission'}, ['update-apply']);
+    chk('existing version survives rejected staging', r.status !== 0 && /injected before admission/.test(r.stderr));
     chk('existing version remains intact', fs.readFileSync(path.join(staged, 'reposuite-gateway'), 'utf8') === 'do not replace');
     chk('existing version leaves current unchanged', path.basename(fs.readlinkSync(paths.current)) === '0.0.1');
     fs.rmSync(t, { recursive: true, force: true });

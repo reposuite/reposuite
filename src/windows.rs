@@ -49,6 +49,15 @@ impl Write for UnixStream {
 }
 impl Drop for UnixStream { fn drop(&mut self) { unsafe { closesocket(self.0); } } }
 
+pub fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn reject_symlink(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     match fs::symlink_metadata(path) {

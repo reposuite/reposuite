@@ -1,80 +1,54 @@
 # Updating RepoSuite
 
 ```bash
-reposuite update check     # installed vs npm latest
-npm update -g reposuite    # fetch the new package
-reposuite update apply     # activate — defers while agent sessions run
+reposuite update check
+npm update -g reposuite
+reposuite update apply
 ```
 
-Upgrades preserve state: projects, Gateway identity, credentials,
-transcripts and Relay sessions live under `~/.local/share/reposuite*` and
-`~/.reposuite` — outside the versioned runtime. The systemd units always
-point at the activated `current` symlink, so an npm replacement can never
-leave a running service pointing at deleted paths.
+Setup and updates defer while Relay has active sessions. If an update reports
+unknown session state, check `reposuite status` and restore Relay connectivity
+before retrying. Stop independent database writers before updating.
+
+The installer stages new binaries, takes a private SQLite snapshot including
+committed WAL pages, and checks both workers with cloud transport disabled.
+The old service stays online during this check. Allow space for a full store
+copy and the candidate's migration work. If the check fails, the old runtime
+and store remain selected. If the store changes during the check, retry when
+the service is idle.
+
+After readiness the installer briefly stops the service, rechecks the database
+and switches the binaries and proven store together. If the CLI reports a
+**committed** generation, check `reposuite status` and `reposuite doctor`.
+Repair that generation before resuming work. A public client may already have
+written data. On Linux inspect `journalctl --user -u reposuited.service`.
+
+## State and rollback
+
+The installation root is `${XDG_DATA_HOME:-$HOME/.local/share}/reposuite` on
+Linux and `%LOCALAPPDATA%\reposuite` on Windows. **Keep the selected version
+directory. It contains live data.** Linux resolves the database through
+`current/store/host.sqlite3`. Windows reads the generation name from
+`current-version` and uses `versions\<generation>\store\host.sqlite3`.
+The first update from the previous layout reads `gateway/store`. That
+directory no longer receives writes after the swap. The durable connector
+and Relay home stay outside the generation.
 
 ```bash
-reposuite rollback         # re-activate the previous runtime version
-reposuite uninstall        # remove units + activation; state preserved
-reposuite purge-state      # explicit full state removal
+reposuite rollback         # test previous workers against a copy of current data
+reposuite uninstall        # remove service and preserve state for setup
+reposuite purge-state      # permanently remove owned state
 ```
+
+Rollback fails safely if the previous workers cannot open the current schema.
+The [transaction design](docs/update-transaction-design.md) describes the
+commit boundary and failure handling.
 
 ## Windows service mode
 
-Windows setup and updates check the effective token for membership in the
-Administrators group. For an administrator, the CLI also registers and
-runs a temporary, disabled-trigger S4U task using its `version` command.
-This exercises Task Scheduler registration and a real batch logon, including
-group and deny policies; checking an account's direct rights alone would miss
-those policies. The temporary task is removed after the probe. If the probe
-does not succeed, the CLI selects a logon-trigger task with an interactive
-token. Otherwise it selects an unattended boot-trigger task with S4U.
-`reposuite doctor` reports the registered mode. A logon-mode service requires
-the user to sign in after a reboot.
-
-Updates register separate candidate and readiness tasks before stopping the
-existing service. Their triggers remain disabled during staging. The old task
-definition is retained if staging or pre-admission readiness fails; recovery
-attempts to restart it if it was running. Once the public service starts,
-automatic store rollback is disabled because clients may have written data.
-An error after that point reports the retained old task and the candidate for
-operator inspection. If retiring the old task fails after activation, the CLI
-reports both the active new service and the old task that needs removal.
-
-## Beta.2 store migration on Linux
-
-Use the new package's `reposuite update apply`. Leave the user service under
-CLI control throughout the update. Stop any independent writers first.
-The CLI stops the previous service and runs the candidate against the real
-store with a private socket, empty connector state and disposable Relay home.
-The public socket and paired cloud connection remain offline during this check.
-Allow 30 seconds for readiness plus service stop and start time.
-
-If the private check fails, the CLI restores the newly published v3 snapshot
-when present, restores the previous runtime and checks its health. A failed
-update exits nonzero even after successful recovery. Check `reposuite status`
-and retry the same update after fixing the cause. A displaced candidate store
-remains beside the store as `failed-*`. Protect it like live user data.
-
-**The public start request ends automatic recovery.** If public startup fails,
-inspect `journalctl --user -u reposuited.service`. A client may already have
-written data. Ordinary `reposuite rollback` changes binaries only. Beta.2
-cannot read v15.
-
-### Operator-only return to beta.2 after admission
-
-1. Fence access and reconcile or explicitly authorize loss of all changes
-   since migration. Run `systemctl --user disable --now reposuited.service`.
-   Confirm all writers have stopped. Preserve a private copy of the complete
-   data root, unit and working binaries before proceeding.
-2. Resolve the actual store directory D with
-   `realpath "${XDG_DATA_HOME:-$HOME/.local/share}/reposuite/gateway/store"`.
-   Inspect the owner-only sibling `D.v3-backup/host.sqlite3` with SQLite
-   read-only. Require `PRAGMA integrity_check` to return `ok`, the Gateway
-   schema in `rsg_meta` to be 3, and `rsg_installation` to match the live
-   installation. Stop if any check fails.
-3. Move D intact to an unused sibling. Recreate D with mode 0700 and copy
-   only the verified snapshot into D as `host.sqlite3` with mode 0600.
-   Keep the connector identity and matching credentials outside D.
-4. Run the verified beta.2 package's `reposuite setup --quiet` and check
-   `reposuite status`, installation ID and project data before reopening
-   traffic. Keep the displaced store for reconciliation.
+Setup and updates check the effective administrator token and exercise a
+temporary S4U task. A successful probe selects an unattended boot trigger.
+Otherwise the supervisor starts on interactive logon. `reposuite doctor`
+reports the mode. The staged task checks the activation marker before it can
+start public workers. If retiring a disabled old task fails, the CLI names
+the task to remove.

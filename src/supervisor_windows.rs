@@ -58,18 +58,10 @@ impl Worker {
         Ok(())
     }
 }
-pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> {
-    if let Some(parent) = store.parent() {
-        if let Ok(parent) = parent.canonicalize() {
-            let store = parent.join("store");
-            if super::swap_windows::pending(&store)? {
-                let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).open(super::paths().root.join(".runtime.lock"))?;
-                super::windows::lock_file(&lock, true)?;
-                super::swap_windows::recover(&store)?;
-            }
-        }
-    }
+pub fn run(p: &Paths, private: bool) -> io::Result<()> {
     let _lock = super::service_windows::supervisor_lock(p)?;
+    let store = if private { p.gateway.join("store") } else { super::upgrade::public_store(p)? };
+    let deadline = Instant::now() + Duration::from_secs(30);
     STOP.store(false, Ordering::Relaxed);
     if unsafe { SetConsoleCtrlHandler(Some(shutdown), 1) } == 0 { return Err(io::Error::last_os_error()); }
     let exe = env::current_exe()?;
@@ -79,7 +71,10 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         if private {
             let system_root = env::var_os("SystemRoot");
-            command.env_clear().env("HOME", &p.root).env("USERPROFILE", &p.root);
+            command.current_dir(&p.root).env_clear();
+            for key in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+                command.env(key, &p.root);
+            }
             if let Some(root) = system_root { command.env("SystemRoot", root); }
         }
         command.arg("serve");
@@ -91,9 +86,22 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
     workers[1].command.env("REPOSUITE_HOME", &p.root).env_remove("REPOSUITE_CLOUD_WSS").env_remove("REPOSUITE_GATEWAY_LABEL");
     let inject = env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("supervisor");
     let result = 'monitor: loop {
-        if STOP.load(Ordering::Relaxed) { break Ok(()); }
+        if STOP.load(Ordering::Relaxed) {
+            if private { break Err(io::Error::other("readiness interrupted")); }
+            break Ok(());
+        }
         for worker in &mut workers { if let Err(e) = worker.tick() { break 'monitor Err(e); } }
         if inject { break Err(io::Error::other("injected supervisor failure")); }
+        if private {
+            if workers.iter().any(|w| w.child.is_none()) {
+                break Err(io::Error::other("candidate worker failed"));
+            }
+            match super::upgrade::ready(p, deadline) {
+                Ok(true) => break Ok(()),
+                Ok(false) => (),
+                Err(e) => break Err(e),
+            }
+        }
         thread::sleep(Duration::from_millis(100));
     };
     for worker in &mut workers {

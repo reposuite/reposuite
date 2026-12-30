@@ -13,8 +13,6 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-mod swap_windows;
-#[cfg(windows)]
 mod service_windows;
 #[cfg(windows)]
 use windows::UnixStream;
@@ -63,7 +61,7 @@ fn paths() -> Paths {
     let root = PathBuf::from(env::var_os("LOCALAPPDATA")
         .unwrap_or_else(|| die("LOCALAPPDATA is not set"))).join("reposuite");
     Paths {
-        versions: root.join("versions"), current: root.join("current"),
+        versions: root.join("versions"), current: root.join("current-version"),
         gateway: root.join("gateway"), relay: root.join("relay"),
         env_file: root.join("gateway.env"), socket: root.join("run/gateway.sock"),
         units: root.join("services"), root,
@@ -162,12 +160,15 @@ fn have_in_path(cmd: &str, path: &std::ffi::OsStr, extensions: &str) -> bool {
     env::split_paths(path).any(|dir| extensions.split(';').filter(|ext| !ext.is_empty())
         .any(|ext| dir.join(format!("{cmd}{ext}")).is_file()))
 }
+#[cfg(unix)]
 fn systemd_ok() -> bool {
     cmd_ok("systemctl", &["--user", "daemon-reload"]) && cmd_ok("systemctl", &["--user", "list-units"])
 }
+#[cfg(unix)]
 fn cmd_ok(bin: &str, args: &[&str]) -> bool {
     Command::new(bin).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
+#[cfg(unix)]
 fn svc(verb: &str, units: &[&str]) -> bool {
     let mut a = vec!["--user", verb];
     a.extend_from_slice(units);
@@ -180,27 +181,8 @@ fn is_active(unit: &str) -> bool {
 }
 #[cfg(windows)]
 fn is_active(unit: &str) -> bool { unit == "reposuited" && service_windows::active(&paths()) }
-#[cfg(unix)]
 fn current_version(p: &Paths) -> Option<String> {
-    fs::read_link(&p.current).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
-}
-#[cfg(windows)]
-fn current_version(p: &Paths) -> Option<String> {
-    fs::read_to_string(p.root.join("current-version")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
-}
-fn activate(p: &Paths, version: &str) -> std::io::Result<()> {
-    let target = p.versions.join(version);
-    if !target.exists() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "version not installed")); }
-    let tmp = p.current.with_extension("tmp");
-    #[cfg(unix)]
-    let _ = fs::remove_file(&tmp);
-    #[cfg(windows)]
-    let _ = fs::remove_dir(&tmp);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(fs::canonicalize(&target)?, &tmp)?;
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(fs::canonicalize(&target)?, &tmp)?;
-    fs::rename(&tmp, &p.current)
+    upgrade::selector(&p.current).ok().flatten().map(|s| upgrade::release(&s).to_owned())
 }
 // pkg_bin_dir: binaries inside THIS installed npm package (new version).
 #[cfg(unix)]
@@ -228,7 +210,7 @@ fn installed_bin_dir(p: &Paths) -> Option<PathBuf> {
 }
 #[cfg(windows)]
 fn installed_bin_dir(p: &Paths) -> Option<PathBuf> {
-    let version = current_version(p)?;
+    let version = upgrade::selector(&p.current).ok()??;
     let dir = p.versions.join(version).join("bin");
     OWNED_BINS.iter().all(|n| dir.join(format!("{n}.exe")).is_file()).then_some(dir)
 }
@@ -341,38 +323,8 @@ fn running_sessions(p: &Paths) -> i64 {
     }
 }
 
-// Rename into place so repeating setup can replace a running executable.
 #[cfg(unix)]
-fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
-    let tmp = bin.join(format!(".{name}.{}", std::process::id()));
-    fs::copy(src, &tmp)?;
-    fs::rename(tmp, bin.join(name))
-}
-
-#[cfg(windows)]
-fn stage(src: &Path, bin: &Path, name: &str) -> std::io::Result<()> {
-    let dest = bin.join(name);
-    swap_windows::recover(&dest)?;
-    swap_windows::cleanup(&dest);
-    for n in 0..1000 {
-        let base = format!(".{name}.{}.{n}", std::process::id());
-        let tmp = bin.join(format!("{base}.new"));
-        let backup = bin.join(format!("{base}.old"));
-        if backup.try_exists()? { continue; }
-        let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        std::io::copy(&mut fs::File::open(src)?, &mut out)?;
-        out.sync_all()?;
-        drop(out);
-        return swap_windows::replace(&dest, &tmp, &backup);
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "cannot allocate staging file"))
-}
-
-fn write_unit(p: &Paths, bin: &Path, mode: &str) -> std::io::Result<()> {
+fn write_unit(p: &Paths, bin: &Path) -> std::io::Result<()> {
     fs::create_dir_all(&p.units)?;
     let unit = format!(r#"[Unit]
 Description=RepoSuite Gateway and Relay (user)
@@ -382,7 +334,7 @@ UMask=0077
 EnvironmentFile={}
 Environment="XDG_DATA_HOME={}"
 Environment="XDG_RUNTIME_DIR={}"
-ExecStart="{}/reposuite" {mode}
+ExecStart="{}/reposuite" supervise
 KillMode=mixed
 Restart=on-failure
 RestartSec=3
@@ -410,20 +362,21 @@ WantedBy=default.target
     writeln!(config, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}")
 }
 
+#[cfg(unix)]
 struct Snapshot {
     config: Option<Vec<u8>>,
-    version: Option<String>,
     units: Vec<(&'static str, Option<Vec<u8>>)>,
     active: Vec<&'static str>,
     enabled: Vec<&'static str>,
 }
-fn snapshot(p: &Paths) -> Snapshot {
+#[cfg(unix)]
+fn snapshot(p: &Paths) -> std::io::Result<Snapshot> {
     let config = match fs::read(&p.env_file) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => die(&format!("cannot snapshot gateway.env: {e}")),
+        Err(e) => return Err(e),
     };
-    let mut snap = Snapshot { config, version: current_version(p), units: vec![], active: vec![], enabled: vec![] };
+    let mut snap = Snapshot { config, units: vec![], active: vec![], enabled: vec![] };
     for unit in OWNED_UNITS.into_iter().chain(OLD_UNITS) {
         let content = match fs::read(p.units.join(unit)) {
             Ok(bytes) => {
@@ -433,16 +386,17 @@ fn snapshot(p: &Paths) -> Snapshot {
                 Some(bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => die(&format!("cannot snapshot {unit}: {e}")),
+            Err(e) => return Err(e),
         };
         snap.units.push((unit, content));
     }
-    snap
+    Ok(snap)
 }
 // owned_pids returns PIDs of live processes whose executable lives inside
 // this installation's versioned tree. Strictly scoped: the /proc exe target
 // must resolve under versions/ or current/bin AND match an owned binary
 // name — nothing else on the host is ever matched or signalled.
+#[cfg(unix)]
 fn owned_pids(p: &Paths) -> Vec<u32> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(c) = fs::canonicalize(&p.versions) { roots.push(c); }
@@ -477,17 +431,7 @@ fn kill_pids(pids: &[u32]) {
     for pid in pids { unsafe { libc::kill(*pid as i32, libc::SIGKILL); } }
 }
 
-#[cfg(windows)]
-fn kill_pids(pids: &[u32]) {
-    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE}};
-    for pid in pids {
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, *pid);
-            if !h.is_null() { TerminateProcess(h, 1); CloseHandle(h); }
-        }
-    }
-}
-
+#[cfg(unix)]
 fn restore(p: &Paths, s: &Snapshot) -> bool {
     let mut all = true;
     let managed = systemd_ok();
@@ -512,13 +456,6 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
             None => (),
         }
     }
-    if let Some(v) = &s.version {
-        all &= activate(p, v).is_ok();
-    } else {
-        let _ = fs::remove_file(&p.current);
-        kill_pids(&owned_pids(p));
-        all &= owned_pids(p).is_empty();
-    }
     if managed {
         all &= cmd_ok("systemctl", &["--user", "daemon-reload"]);
         if !s.enabled.is_empty() { all &= svc("enable", &s.enabled); }
@@ -530,8 +467,7 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
     all
 }
 // Require a responding local API even before pairing or cloud connectivity.
-fn health_wait(p: &Paths, inject: bool) -> bool {
-    if inject && env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
+fn health_wait(p: &Paths) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let last = loop {
         let missing = if cloud_status(p).is_none() { "gateway /v1/cloud/status probe" }
@@ -547,96 +483,6 @@ fn health_wait(p: &Paths, inject: bool) -> bool {
     #[cfg(windows)]
     eprintln!("reposuite: health check timed out waiting for {last}; inspect the supervisor and daemon errors");
     false
-}
-enum Activation { Setup, Update, Rollback }
-
-fn apply_runtime(p: &Paths, version: &str, bin: &Path, action: Activation) {
-    if !systemd_ok() { die("systemd --user unavailable — staged only, activation skipped"); }
-    let snap = snapshot(p);
-    let gated = !matches!(action, Activation::Rollback) && p.gateway.join("store/host.sqlite3")
-        .try_exists().unwrap_or_else(|e| die(&format!("cannot inspect gateway store: {e}")));
-    let id = std::process::id().to_string();
-    let check = upgrade::private_paths(&id);
-    let migration = std::cell::OnceCell::<upgrade::Migration>::new();
-    let fail = |msg: &str| -> ! {
-        eprintln!("reposuite: {msg} — restoring previous runtime");
-        if let Some(m) = migration.get() {
-            if !svc("stop", &OWNED_UNITS) || !owned_pids(p).is_empty() {
-                die("RECOVERY FAILED — cannot establish quiescence");
-            }
-            let _ = fs::remove_dir_all(&check.root);
-            m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED — gateway restore: {e}")));
-        }
-        if migration.get().is_some() {
-            // A crash loop may have hit systemd's start limit.
-            let _ = svc("reset-failed", &OWNED_UNITS);
-        }
-        if !restore(p, &snap) {
-            die(&format!("RECOVERY FAILED — manual intervention required (previous: {})", snap.version.clone().unwrap_or_else(|| "none".into())));
-        }
-        if migration.get().is_some() && !snap.active.is_empty() && !health_wait(p, false) {
-            die("RECOVERY FAILED — previous services did not become ready");
-        }
-        if matches!(action, Activation::Update) {
-            fs::remove_dir_all(p.versions.join(version)).unwrap_or_else(|e| die(&format!("failed stage cleanup: {e}")));
-        }
-        ok(&format!("previous runtime restored{}", snap.version.as_ref().map(|v| format!(" ({v})")).unwrap_or_default()));
-        std::process::exit(1)
-    };
-    if !bin.join("reposuite").exists() {
-        // Rollback targets from before the transition contain only the two daemons.
-        stage(&env::current_exe().unwrap(), bin, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
-    }
-    for old in OLD_UNITS {
-        let path = p.units.join(old);
-        if !path.exists() { continue; }
-        if !svc("disable", &["--now", old]) { fail("cannot retire old user service"); }
-        if fs::remove_file(path).is_err() { fail("cannot remove old unit"); }
-    }
-    if p.units.join(OWNED_UNITS[0]).exists() && !svc("stop", &OWNED_UNITS) {
-        fail("cannot stop previous supervisor");
-    }
-    // Orphans from a previous partial install hold the socket/port and would
-    // defeat the new units' bind — reap them before restart. Scoped strictly
-    // to executables inside this installation's versioned tree.
-    let orphans = owned_pids(p);
-    if !orphans.is_empty() {
-        kill_pids(&orphans);
-        // Bounded failure path: any survivor would still hold the socket/port.
-        if !owned_pids(p).is_empty() { fail("could not terminate orphan processes"); }
-    }
-    let mode = if gated { format!("supervise-check {id}") } else { "supervise".into() };
-    if activate(p, version).is_err() { fail("activation error"); }
-    if write_unit(p, bin, &mode).is_err() { fail("cannot write service configuration"); }
-    if !cmd_ok("systemctl", &["--user", "daemon-reload"]) { fail("daemon-reload failed"); }
-    // enable only installs symlinks — it does NOT start units. Restart them
-    // (start if not running) so the NEW binaries actually execute, then
-    // verify the supervisor is active before health polling.
-    let units = OWNED_UNITS.map(|u| u.trim_end_matches(".service"));
-    if !svc("enable", &units) { fail("service enable failed"); }
-    if gated {
-        if create_private_dir(&check.root).is_err() { fail("cannot isolate readiness check"); }
-        mkdir700(&check.gateway);
-        mkdir700(&check.relay);
-        migration.get_or_init(|| upgrade::Migration::begin(p)
-            .unwrap_or_else(|e| fail(&format!("snapshot inspection: {e}"))));
-    }
-    if !svc("restart", &units) { fail("service start failed"); }
-    for u in units { if !is_active(u) { fail("service did not become active"); } }
-    if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("start") { fail("injected service failure"); }
-    if !health_wait(if gated { &check } else { p }, true) { fail("health verification failed"); }
-    if gated {
-        if env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("before-admission") { fail("injected before admission"); }
-        if !svc("stop", &units) || !owned_pids(p).is_empty() { fail("cannot stop readiness check"); }
-        let _ = fs::remove_dir_all(&check.root);
-        if write_unit(p, bin, "supervise").is_err() || !cmd_ok("systemctl", &["--user", "daemon-reload"]) {
-            fail("cannot prepare admission");
-        }
-        // A start request may admit writes even if systemctl loses its reply.
-        if !svc("start", &units) || !health_wait(p, false) {
-            die("public start failed — automatic rollback disabled, inspect reposuited.service");
-        }
-    }
 }
 
 // ---- protected invite input: /dev/tty with echo disabled, always restored ----
@@ -737,27 +583,25 @@ fn read_invite(value: Option<&str>) -> String {
     invite
 }
 
-#[cfg(unix)]
-fn cmd_setup(p: &Paths, quiet: bool) {
-    let b = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
-    if is_active("reposuited") || (p.units.join(OLD_UNITS[1]).exists() && is_active("reposuite-relay")) {
-        let sessions = running_sessions(p);
-        if sessions > 0 { die(&format!("{sessions} agent session(s) running — deferring setup")); }
-        if sessions < 0 { die("Relay state unknown — deferring setup (fail closed)"); }
+fn install(p: &Paths, setup: bool) {
+    let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
+    if !p.versions.exists() { mkdir700(&p.versions); }
+    if setup && !p.current.exists() {
+        for dir in [&p.gateway, &p.relay, &p.gateway.join("cloud")] { mkdir700(dir); }
+        for dir in [&p.gateway.join("store"), p.socket.parent().unwrap()] {
+            #[cfg(unix)]
+            mkdir700(dir);
+            #[cfg(windows)]
+            mkdir_gateway(dir);
+        }
+        check_ancestors(&p.gateway.join("store"));
+        check_ancestors(p.socket.parent().unwrap());
     }
-    mkdir700(&p.root);
-    migrate_legacy(p);
-    let vdir = p.versions.join(VERSION).join("bin");
-    mkdir700(&vdir);
-    for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
-    stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
-    mkdir700(&p.gateway); mkdir700(&p.relay);
-    mkdir700(&p.gateway.join("store"));   // SQLite store root (strict whitelist)
-    mkdir700(&p.gateway.join("cloud"));   // durable cloud identity/creds
-    if let Some(parent) = p.socket.parent() { mkdir700(parent); }
-    check_ancestors(&p.gateway.join("store"));
-    check_ancestors(p.socket.parent().unwrap());
-    apply_runtime(p, VERSION, &vdir, Activation::Setup);
+    upgrade::apply(p, &bin, VERSION, setup).unwrap_or_else(|e| die(&e.to_string()));
+}
+
+fn cmd_setup(p: &Paths, quiet: bool) {
+    install(p, true);
     if quiet { return; }
     ok(&format!("setup complete (v{VERSION})"));
     let stdin = std::io::stdin();
@@ -767,125 +611,6 @@ fn cmd_setup(p: &Paths, quiet: bool) {
         if std::io::stdout().flush().is_ok() && matches!(stdin.read_line(&mut answer), Ok(n) if n > 0)
             && matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
             cmd_pair(p, &PairOptions::default());
-        }
-    }
-}
-
-#[cfg(windows)]
-fn cmd_setup(p: &Paths, quiet: bool) {
-    let exe = env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
-    let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
-    if service_windows::exists() { die("service already installed; uninstall it before setting up again"); }
-    let vdir = p.versions.join(VERSION).join("bin");
-    mkdir700(&vdir);
-    for name in OWNED_BINS {
-        let file = format!("{name}.exe");
-        stage(&bin.join(&file), &vdir, &file).unwrap_or_else(|e| die(&format!("copy {file}: {e}")));
-    }
-    stage(&exe, &vdir, "reposuite.exe").unwrap_or_else(|e| die(&format!("copy reposuite.exe: {e}")));
-    for dir in [&p.gateway, &p.gateway.join("cloud")] { mkdir700(dir); }
-    mkdir_gateway(&p.gateway.join("store"));
-    mkdir_gateway(p.socket.parent().unwrap());
-    service_windows::write_config(p).unwrap_or_else(|e| die(&format!("cannot write gateway configuration: {e}")));
-    apply_windows_runtime(p, VERSION, &vdir, false);
-    if !quiet { ok(&format!("setup complete (v{VERSION})")); }
-}
-
-#[cfg(windows)]
-fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
-    use std::cell::Cell;
-    let previous = current_version(p);
-    let had_task = service_windows::exists();
-    let was_active = service_windows::active(p);
-    let old = service_windows::current_name().unwrap_or_else(|e| die(&format!("cannot identify previous task: {e}")));
-    if had_task && previous.as_ref().is_none_or(|v| !p.versions.join(v).join("bin/reposuite.exe").is_file()) {
-        die("cannot determine previous service executable");
-    }
-    let exe = bin.join("reposuite.exe");
-    if !exe.is_file() { die("target service executable is missing"); }
-    let gated = !rollback && p.gateway.join("store/host.sqlite3").try_exists()
-        .unwrap_or_else(|e| die(&format!("cannot inspect gateway store: {e}")));
-    // Register both tasks before stopping the old task. Neither uses /F.
-    let (candidate, mode, check_task) = service_windows::stage_before_stop(
-        gated, had_task,
-        || service_windows::prepare(&exe, "supervise"),
-        |mode| service_windows::prepare_mode(&exe, &format!("supervise-check {}", std::process::id()), mode),
-        || service_windows::stop_named(&old, p), service_windows::remove_named,
-    ).unwrap_or_else(|e| {
-        let restart = if was_active { service_windows::start_named(&old, p) } else { Ok(()) };
-        die(&format!("{e}; previous service restart: {restart:?}"));
-    });
-    let migration = if gated {
-        match upgrade::Migration::begin(p) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                let cleanup = service_windows::remove_named(&candidate);
-                let check_cleanup = check_task.as_ref().map(|t| service_windows::remove_named(t));
-                let restart = if was_active { service_windows::start_named(&old, p) } else { Ok(()) };
-                die(&format!("snapshot inspection: {e}; previous task retained; restart: {restart:?}; candidate cleanup: {cleanup:?}; readiness cleanup: {check_cleanup:?}"));
-            }
-        }
-    } else { None };
-    let check = upgrade::private_paths(&std::process::id().to_string());
-    let check_removed = Cell::new(false);
-    let version_written = Cell::new(false);
-    let fail = |reason: &str| -> ! {
-        service_windows::cleanup_candidates(&candidate,
-            if check_removed.get() { None } else { check_task.as_deref() },
-            service_windows::active(&check), service_windows::active(p),
-            |name, private| service_windows::stop_named(name, if private { &check } else { p }),
-            service_windows::remove_named,
-        ).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - {reason}; cannot clean staged tasks: {e}; previous task retained")));
-        if let Some(m) = &migration { m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED - gateway restore: {e}; previous task retained"))); }
-        let _ = fs::remove_dir_all(&check.root);
-        if version_written.get() {
-            let path = p.root.join("current-version");
-            if let Some(v) = &previous { fs::write(path, v).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - cannot restore activation: {e}"))); }
-            else if let Err(e) = fs::remove_file(path) { if e.kind() != std::io::ErrorKind::NotFound { die(&format!("RECOVERY FAILED - cannot clear activation: {e}")); } }
-        }
-        if was_active {
-            service_windows::start_named(&old, p).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - cannot restart previous service: {e}; previous task retained")));
-            if !health_wait(p, false) { die("RECOVERY FAILED - previous service did not become ready; previous task retained"); }
-        }
-        die(&format!("{reason} - previous task retained{}", if was_active { " and restarted" } else { "" }));
-    };
-    if gated {
-        if let Err(e) = service_windows::create_gateway_directory(&check.root) { fail(&format!("cannot isolate readiness check: {e}")); }
-        if let Err(e) = create_private_dir(&check.gateway) { fail(&format!("cannot create readiness gateway directory: {e}")); }
-        if let Err(e) = create_private_dir(&check.relay) { fail(&format!("cannot create readiness relay directory: {e}")); }
-        let t = check_task.as_ref().unwrap();
-        if let Err(e) = service_windows::start_named(t, &check) { fail(&format!("cannot start readiness check: {e}")); }
-        if !health_wait(&check, true) { fail("readiness check failed"); }
-        if let Err(e) = service_windows::stop_named(t, &check) { fail(&format!("cannot stop readiness check: {e}")); }
-        if let Err(e) = service_windows::remove_named(t) { fail(&format!("cannot remove readiness task: {e}")); }
-        check_removed.set(true);
-        let _ = fs::remove_dir_all(&check.root);
-    }
-    // Public admission can migrate the store; it is not safe to undo it after admission.
-    if let Err(e) = service_windows::start_named(&candidate, p) {
-        if gated { die(&format!("public start failed: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
-        fail(&format!("cannot start service: {e}"));
-    }
-    if !health_wait(p, !gated) {
-        if gated { die(&format!("public health check failed; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
-        fail("service health verification failed");
-    }
-    if let Err(e) = service_windows::publish(&candidate, &exe, mode) {
-        if gated { die(&format!("cannot enable candidate trigger: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
-        fail(&format!("cannot enable candidate trigger: {e}"));
-    }
-    version_written.set(true);
-    if let Err(e) = fs::write(p.root.join("current-version"), version) {
-        if gated { die(&format!("cannot record activation: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
-        fail(&format!("cannot record activation: {e}"));
-    }
-    if let Err(e) = service_windows::commit(&candidate) {
-        if gated { die(&format!("cannot activate service task: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
-        fail(&format!("cannot activate service task: {e}"));
-    }
-    if had_task {
-        if let Err(e) = service_windows::remove_named(&old) {
-            die(&format!("new service is active, but previous task {old} could not be removed: {e}; remove it to avoid duplicate starts"));
         }
     }
 }
@@ -957,7 +682,7 @@ fn save_pair_attempt(p: &Paths, id: &str, expires_in: u64) -> std::io::Result<()
         drop(file);
         #[cfg(windows)]
         // The file is flushed and write-through is requested; without directory fsync, rename durability still depends on the filesystem and hardware.
-        swap_windows::move_file(&tmp, &path)?;
+        windows::move_file(&tmp, &path)?;
         #[cfg(unix)]
         fs::rename(&tmp, &path)?;
         #[cfg(unix)]
@@ -1413,87 +1138,21 @@ fn service_op(verb: &str) {
     cmd_status(&p);
 }
 
-fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
-    let num = |s: &str| -> Vec<i64> { s.split(|c: char| c == '.' || c == '-' || c == '+')
-        .map(|p| p.parse::<i64>().unwrap_or(0)).collect() };
-    num(a).cmp(&num(b))
+fn cmd_update_apply(p: &Paths) {
+    install(p, false);
+    ok(&format!("activated {VERSION}"));
 }
 
-#[cfg(unix)]
-fn cmd_update_apply(p: &Paths) {
-    let cur = current_version(p);
-    let s = running_sessions(p);
-    if s != 0 {
-        if s > 0 { die(&format!("{s} agent session(s) running — deferring activation")); }
-        die("Relay state unknown — deferring activation (fail closed)");
-    }
-    let b = pkg_bin_dir().unwrap_or_else(|| die("new package carries no platform binaries"));
-    mkdir700(&p.versions);
-    let version_dir = p.versions.join(VERSION);
-    create_private_dir(&version_dir)
-        .unwrap_or_else(|e| die(&format!("cannot stage {VERSION} without overwriting an existing version: {e}")));
-    let vdir = version_dir.join("bin");
-    create_private_dir(&vdir)
-        .unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
-    for f in OWNED_BINS { stage(&b.join(f), &vdir, f).unwrap_or_else(|e| die(&format!("copy {f}: {e}"))); }
-    stage(&env::current_exe().unwrap(), &vdir, "reposuite").unwrap_or_else(|e| die(&e.to_string()));
-    apply_runtime(p, VERSION, &vdir, Activation::Update);
-    ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
-}
-#[cfg(windows)]
-fn cmd_update_apply(p: &Paths) {
-    let cur = current_version(p);
-    let sessions = running_sessions(p);
-    if sessions != 0 {
-        if sessions > 0 { die(&format!("{sessions} agent session(s) running — deferring activation")); }
-        die("Relay state unknown — deferring activation (fail closed)");
-    }
-    let b = pkg_bin_dir().unwrap_or_else(|| die("new package carries no platform binaries"));
-    mkdir700(&p.versions);
-    let version_dir = p.versions.join(VERSION);
-    create_private_dir(&version_dir).unwrap_or_else(|e| die(&format!("cannot stage {VERSION}: {e}")));
-    let vdir = version_dir.join("bin");
-    create_private_dir(&vdir).unwrap_or_else(|e| die(&format!("cannot create staging directory: {e}")));
-    for name in OWNED_BINS {
-        let file = format!("{name}.exe");
-        stage(&b.join(&file), &vdir, &file).unwrap_or_else(|e| die(&format!("copy {file}: {e}")));
-    }
-    stage(&env::current_exe().unwrap(), &vdir, "reposuite.exe").unwrap_or_else(|e| die(&e.to_string()));
-    apply_windows_runtime(p, VERSION, &vdir, false);
-    ok(&format!("activated {VERSION}{}", cur.filter(|c| c != VERSION).map(|c| format!(" (previous {c} kept for rollback)")).unwrap_or_default()));
-}
-
-#[cfg(unix)]
 fn cmd_rollback(p: &Paths) {
-    let cur = current_version(p);
-    let mut versions: Vec<String> = fs::read_dir(&p.versions).ok().map(|it| it.flatten()
-        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-    versions.retain(|v| Some(v) != cur.as_ref());
-    versions.sort_by(|a, b| cmp_ver(a, b));
-    let target = versions.pop().unwrap_or_else(|| die("no previous version to roll back to"));
-    let s = running_sessions(p);
-    if s != 0 {
-        if s > 0 { die(&format!("{s} agent session(s) running — stop them first")); }
-        die("Relay state unknown — refusing rollback (fail closed)");
-    }
-    apply_runtime(p, &target, &p.versions.join(&target).join("bin"), Activation::Rollback);
-    ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
-}
-#[cfg(windows)]
-fn cmd_rollback(p: &Paths) {
-    let cur = current_version(p);
-    let mut versions: Vec<String> = fs::read_dir(&p.versions).ok().map(|it| it.flatten()
-        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-    versions.retain(|v| Some(v) != cur.as_ref());
-    versions.sort_by(|a, b| cmp_ver(a, b));
-    let target = versions.pop().unwrap_or_else(|| die("no previous version to roll back to"));
-    let sessions = running_sessions(p);
-    if sessions != 0 {
-        if sessions > 0 { die(&format!("{sessions} agent session(s) running — stop them first")); }
-        die("Relay state unknown — refusing rollback (fail closed)");
-    }
-    apply_windows_runtime(p, &target, &p.versions.join(&target).join("bin"), true);
-    ok(&format!("rolled back {} -> {target}", cur.unwrap_or_else(|| "none".into())));
+    let current = upgrade::selector(&p.current).unwrap_or_else(|e| die(&e.to_string()))
+        .unwrap_or_else(|| die("no active runtime"));
+    let previous = fs::read_to_string(p.versions.join(&current).join("previous"))
+        .unwrap_or_else(|_| die("no previous version to roll back to"));
+    if !upgrade::valid_slot(&previous) { die("invalid previous generation"); }
+    let version = upgrade::release(&previous);
+    upgrade::apply(p, &p.versions.join(&previous).join("bin"), version, false)
+        .unwrap_or_else(|e| die(&e.to_string()));
+    ok(&format!("rolled back {} -> {version}", upgrade::release(&current)));
 }
 
 fn cmd_update_check() {
@@ -1520,18 +1179,14 @@ fn cmd_uninstall(p: &Paths) {
     }
     for u in OWNED_UNITS { let _ = fs::remove_file(p.units.join(u)); }
     if systemd_ok() { let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status(); }
-    let _ = fs::remove_file(&p.current);
+    upgrade::detach(p).unwrap_or_else(|e| die(&e.to_string()));
     ok(&format!("unit + activation removed; state preserved under {}", p.root.display()));
     println!("  full state removal: reposuite purge-state");
 }
 #[cfg(windows)]
 fn cmd_uninstall(p: &Paths) {
     service_windows::delete(p).unwrap_or_else(|e| die(&format!("cannot uninstall service: {e}")));
-    match fs::remove_file(p.root.join("current-version")) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => die(&format!("cannot remove activation: {e}")),
-    }
+    upgrade::detach(p).unwrap_or_else(|e| die(&e.to_string()));
     ok(&format!("task + activation removed; state preserved under {}", p.root.display()));
     println!("  full state removal: reposuite purge-state");
 }
@@ -1704,15 +1359,11 @@ fn main() {
         }
         _ => None,
     };
-    #[cfg(windows)]
-    if _lock.is_some() {
-        upgrade::recover_store(&p).unwrap_or_else(|e| die(&format!("cannot recover gateway store: {e}")));
-    }
     match sub.as_slice() {
         ["supervise-check", id] if id.parse::<u32>().is_ok() => {
-            supervisor::run(&upgrade::private_paths(id), &p.gateway.join("store"), true).unwrap_or_else(|e| die(&e.to_string()))
+            supervisor::run(&upgrade::private_paths(id), true).unwrap_or_else(|e| die(&e.to_string()))
         }
-        ["supervise"] => supervisor::run(&p, &p.gateway.join("store"), false).unwrap_or_else(|e| die(&e.to_string())),
+        ["supervise"] => supervisor::run(&p, false).unwrap_or_else(|e| die(&e.to_string())),
         ["setup"] => cmd_setup(&p, false),
         ["setup", "--quiet" | "-q"] => cmd_setup(&p, true),
         ["pair", "--cancel"] => match cancel_saved_attempt(&p, false) {
@@ -1761,7 +1412,7 @@ mod portability_tests {
             env_file: root.join("gateway.env"), socket: root.join("run/gateway.sock"),
             units: root.join("units"), root: root.clone(),
         };
-        #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
+        #[cfg(unix)] write_unit(&p, &root).unwrap();
         #[cfg(windows)] service_windows::write_config(&p).unwrap();
         let config = fs::read_to_string(&p.env_file).unwrap();
         let hostname = hostname::get().expect("test requires a usable hostname");
@@ -1771,7 +1422,7 @@ mod portability_tests {
         assert!(config.lines().any(|line| line == format!("REPOSUITE_GATEWAY_LABEL={host}")));
         let existing = b"custom settings\r\n";
         fs::write(&p.env_file, existing).unwrap();
-        #[cfg(unix)] write_unit(&p, &root, "supervise").unwrap();
+        #[cfg(unix)] write_unit(&p, &root).unwrap();
         #[cfg(windows)] service_windows::write_config(&p).unwrap();
         assert_eq!(fs::read(&p.env_file).unwrap(), existing);
 

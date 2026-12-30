@@ -64,7 +64,13 @@ impl Worker {
     }
 }
 
-pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> {
+pub fn run(p: &Paths, private: bool) -> io::Result<()> {
+    let store = if private {
+        p.gateway.join("store")
+    } else {
+        super::upgrade::public_store(p)?
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
     for signal in [libc::SIGTERM, libc::SIGINT] {
         if unsafe { libc::signal(signal, shutdown as *const () as libc::sighandler_t) }
             == libc::SIG_ERR
@@ -77,7 +83,11 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
     let mut workers = OWNED_BINS.map(|name| {
         let mut command = Command::new(bin.join(name));
         if private {
-            command.env_clear().env("HOME", &p.root).env("PATH", "/usr/bin:/bin");
+            command
+                .current_dir(&p.root)
+                .env_clear()
+                .env("HOME", &p.root)
+                .env("PATH", "/usr/bin:/bin");
         }
         command.arg("serve").process_group(0);
         Worker {
@@ -106,6 +116,9 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
     let result = 'monitor: loop {
         let signal = STOP.load(Ordering::Relaxed);
         if signal != 0 {
+            if private {
+                break Err(io::Error::other("readiness interrupted"));
+            }
             break Ok(signal);
         }
         for worker in &mut workers {
@@ -115,6 +128,16 @@ pub fn run(p: &Paths, store: &std::path::Path, private: bool) -> io::Result<()> 
         }
         if inject {
             break Err(io::Error::other("injected supervisor failure"));
+        }
+        if private {
+            if workers.iter().any(|w| w.child.is_none()) {
+                break Err(io::Error::other("candidate worker failed"));
+            }
+            match super::upgrade::ready(p, deadline) {
+                Ok(true) => break Ok(libc::SIGTERM),
+                Ok(false) => (),
+                Err(e) => break Err(e),
+            }
         }
         thread::sleep(Duration::from_millis(100));
     };

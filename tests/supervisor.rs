@@ -14,7 +14,7 @@ impl Runtime {
     fn start(case: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("reposuite-{}-{case}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let cli = dir.join("reposuite");
+        let cli = dir.join("cli");
         fs::copy(env!("CARGO_BIN_EXE_reposuite"), &cli).unwrap();
         for name in ["reposuite-gateway", "reposuite-relay"] {
             let path = dir.join(name);

@@ -97,8 +97,12 @@ reposuite-gateway project bind-workspace --project <key> --path /abs/checkout --
 ```bash
 npm update -g reposuite
 reposuite update apply            # activates the installed version — defers while agent sessions run
-reposuite rollback                # re-activate the previous runtime version
+reposuite rollback                # check previous workers against current data
 ```
+
+Setup and update check the new workers on a private copy while the old service
+runs. **The selected version directory contains the live Gateway store.** See
+[Updating RepoSuite](UPDATING.md) for the paths and failure handling.
 
 ## Services
 
