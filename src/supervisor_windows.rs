@@ -59,6 +59,11 @@ impl Worker {
     }
 }
 pub fn run(p: &Paths, private: bool) -> io::Result<()> {
+    if !private {
+        if !super::upgrade::scheduled_start(p)? { return Ok(()); }
+        // A stale trigger must never signal readiness through the lock.
+        super::upgrade::public_store(p)?;
+    }
     let _lock = super::service_windows::supervisor_lock(p)?;
     let store = if private { p.gateway.join("store") } else { super::upgrade::public_store(p)? };
     let deadline = Instant::now() + Duration::from_secs(30);

@@ -280,7 +280,7 @@ esac
     chk('existing TEST config preserved', fs.readFileSync(config, 'utf8') === original);
     chk('no pairing prompt without TTY', !r.stdout.includes('[Y/n]'));
     chk('delayed-readiness setup exits zero', r.status === 0);
-    chk('only supervisor unit installed', fs.readdirSync(paths.units).join() === 'reposuited.service');
+    chk('only supervisor unit installed', fs.readdirSync(paths.units).filter(name => name !== "default.target.wants").join() === 'reposuited.service');
     const calls = fs.readFileSync(path.join(env.HOME, ".calls"), "utf8").split("\n");
     for (const old of ["reposuite-gateway", "reposuite-relay"])
       chk("retired " + old, calls.includes("disable --now " + old + ".service"));

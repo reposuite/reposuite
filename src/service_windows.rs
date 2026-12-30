@@ -93,6 +93,7 @@ fn private_xml(contents: &str) -> io::Result<Temp> {
             let tmp = Temp(path);
             file.write_all(&[0xff, 0xfe])?;
             for unit in contents.encode_utf16() { file.write_all(&unit.to_le_bytes())?; }
+            file.sync_all()?;
             return Ok(tmp);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -101,27 +102,17 @@ fn private_xml(contents: &str) -> io::Result<Temp> {
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create temporary task XML"))
 }
-// True only when this transaction created the file.
-pub fn write_config(p: &Paths) -> io::Result<bool> {
+pub fn write_config(p: &Paths) -> io::Result<()> {
     windows::reject_symlink(&p.env_file)?;
-    if p.env_file.exists() { return Ok(false); }
+    if p.env_file.try_exists()? { return super::upgrade::durable::sync_file(&p.env_file); }
     let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
         .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
     let host = super::gateway_label();
     if wss.contains(['\r', '\n']) || host.contains(['\r', '\n']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid gateway configuration"));
     }
-    let mut file = match create_private_file(&p.env_file) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if let Err(e) = writeln!(file, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}") {
-        drop(file);
-        let _ = fs::remove_file(&p.env_file);
-        return Err(e);
-    }
-    Ok(true)
+    let config = format!("REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}\n");
+    super::upgrade::durable::write(&p.env_file, config.as_bytes())
 }
 pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
     windows::reject_symlink(&p.env_file)?;
@@ -168,7 +159,8 @@ pub fn current_name() -> io::Result<String> {
 }
 fn task(action: &str) -> io::Result<()> { task_named(action, &current_name()?) }
 pub fn exists() -> bool { task("/Query").is_ok() }
-fn fresh_name() -> io::Result<String> {
+pub fn exists_named(name: &str) -> bool { task_named("/Query", name).is_ok() }
+pub fn fresh_name() -> io::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
     Ok(format!("{} - {}-{now}", name()?, std::process::id()))
 }
@@ -192,27 +184,33 @@ fn admin_token() -> io::Result<bool> {
 }
 // The effective token and an actual S4U logon exercise inherited rights, deny
 // rights and local policy. A successful registration by itself does not.
-fn boot_capable() -> io::Result<bool> {
+fn boot_capable(probe: &str) -> io::Result<bool> {
     if !admin_token()? { return Ok(false); }
-    let probe = fresh_name()?;
     let exe = env::current_exe()?;
-    if register(&probe, &exe, "version", Mode::Boot, false).is_err() { return Ok(false); }
+    if register(probe, &exe, "version", Mode::Boot, false).is_err() { return Ok(false); }
     let result: io::Result<bool> = (|| {
-        task_named("/Run", &probe)?;
+        task_named("/Run", probe)?;
         let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $deadline=(Get-Date).AddSeconds(15); do { $t=Get-ScheduledTask -TaskName $env:REPOSUITE_PROBE; $i=Get-ScheduledTaskInfo -TaskName $env:REPOSUITE_PROBE; if ($i.LastRunTime.Year -gt 2000 -and $t.State -ne 'Running' -and $t.State -ne 'Queued') { if ($i.LastTaskResult -eq 0) { exit 0 } else { exit 1 } }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $deadline); exit 1"])
-            .env("REPOSUITE_PROBE", &probe).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
+            .env("REPOSUITE_PROBE", probe).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
         Ok(output.status.success())
     })();
-    remove_named(&probe).map_err(|e| io::Error::other(format!("cannot remove preflight task {probe}: {e}")))?;
+    remove_named(probe).map_err(|e| io::Error::other(format!("cannot remove preflight task {probe}: {e}")))?;
     Ok(result.unwrap_or(false))
 }
 // Register only after private health. Even a racing logon/boot trigger
 // cannot admit the task until public_store verifies its selected generation.
-pub fn prepare(exe: &Path) -> io::Result<String> {
-    let mode = if boot_capable()? { Mode::Boot } else { Mode::Logon };
-    let candidate = fresh_name()?;
-    register(&candidate, exe, "supervise", mode, true)?;
-    Ok(candidate)
+pub fn prepare_named(exe: &Path, candidate: &str, probe: &str, old: Option<&str>) -> io::Result<()> {
+    let mode = if boot_capable(probe)? { Mode::Boot } else { Mode::Logon };
+    if mode == Mode::Logon && old.map(mode_for).transpose()? == Some(Mode::Boot) {
+        return Err(io::Error::other("cannot replace an unattended boot task without S4U"));
+    }
+    let definition = xml(exe, &user_sid()?, "supervise", mode, true)?;
+    let path = exe.parent().unwrap().parent().unwrap().join("service-task.xml");
+    let bytes: Vec<u8> = std::iter::once(0xfeff).chain(definition.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    super::upgrade::durable::write(&path, &bytes)?;
+    run(&["/Create".as_ref(), "/TN".as_ref(), candidate.as_ref(), "/XML".as_ref(), path.as_os_str()])?;
+    if mode_for(candidate)? != mode { return Err(io::Error::other("incorrect scheduled task mode")); }
+    Ok(())
 }
 pub fn enable(name: &str, enabled: bool) -> io::Result<()> {
     let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
@@ -231,7 +229,8 @@ pub fn mode_for(name: &str) -> io::Result<Mode> {
 pub fn mode() -> io::Result<Mode> { mode_for(&current_name()?) }
 #[cfg(test)]
 fn install(exe: &Path) -> io::Result<()> {
-    let candidate = prepare(exe)?;
+    let candidate = fresh_name()?;
+    prepare_named(exe, &candidate, &format!("{candidate}-0"), None)?;
     if let Err(e) = fs::write(marker()?, &candidate) {
         let _ = remove_named(&candidate);
         return Err(e);
@@ -245,6 +244,28 @@ pub fn supervisor_lock(p: &Paths) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
     windows::lock_file(&file, true)?;
     Ok(file)
+}
+// Task Scheduler can release the supervisor lock before job termination
+// finishes. Windows denies write access to a mapped executable. Hold both
+// images against relaunch through the final SQLite check and selector move.
+pub fn wait_for_workers(p: &Paths) -> io::Result<Vec<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(slot) = super::upgrade::selector(&p.current)? else { return Ok(vec![]) };
+    let bin = p.versions.join(slot).join("bin");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut files = vec![];
+    for worker in super::OWNED_BINS {
+        let image = bin.join(format!("{worker}.exe"));
+        loop {
+            match fs::OpenOptions::new().write(true).share_mode(0).open(&image) {
+                Ok(file) => { files.push(file); break; }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(io::Error::other(format!("cannot verify {worker} exit: {e}"))),
+            }
+        }
+    }
+    Ok(files)
 }
 pub fn active(p: &Paths) -> bool {
     let path = p.root.join(".supervisor.lock");
@@ -295,7 +316,7 @@ mod tests {
     #[ignore]
     fn live_boot_capability_probe() {
         assert!(admin_token().unwrap(), "test requires an elevated administrator token");
-        assert!(boot_capable().unwrap(), "the disposable S4U task could not run");
+        assert!(boot_capable(&fresh_name().unwrap()).unwrap(), "the disposable S4U task could not run");
     }
 
     #[test]

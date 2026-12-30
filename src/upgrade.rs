@@ -1,4 +1,8 @@
 use super::*;
+mod cutover;
+pub(super) mod durable;
+pub use cutover::recover;
+use cutover::Pending;
 use rusqlite::{Connection, OpenFlags};
 use std::io;
 #[cfg(unix)]
@@ -66,6 +70,9 @@ fn store(p: &Paths, slot: Option<&str>) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+pub use scheduled::scheduled_start;
+
 // Public service entry. An unselected scheduled task (including one whose
 // trigger raced publication) cannot use the durable connector.
 pub fn public_store(p: &Paths) -> io::Result<PathBuf> {
@@ -78,6 +85,12 @@ pub fn public_store(p: &Paths) -> io::Result<PathBuf> {
     } else if p.versions.try_exists()? && exe.starts_with(p.versions.canonicalize()?) {
         return Err(io::Error::other("no generation selected"));
     }
+    // Even a racing systemd start must cross the selector barrier. A
+    // process death between rename and dirsync can leave it visible.
+    #[cfg(unix)]
+    if slot.is_some() {
+        durable::sync_dir(&p.root)?;
+    }
     let dir = store(p, slot.as_deref());
     if slot.is_some_and(|s| s.contains('~')) && !dir.join(DB).is_file() {
         return Err(io::Error::other("selected store is missing"));
@@ -87,7 +100,7 @@ pub fn public_store(p: &Paths) -> io::Result<PathBuf> {
 
 pub fn detach(p: &Paths) -> io::Result<()> {
     if selector(&p.current)?.is_some() {
-        fs::rename(&p.current, p.root.join("detached"))?;
+        durable::rename(&p.current, &p.root.join("detached"))?;
     }
     Ok(())
 }
@@ -104,6 +117,9 @@ struct Source {
 
 impl Source {
     fn copy(dir: &Path, dest: &Path, required: bool) -> io::Result<Self> {
+        if dir.with_file_name(".store.swap-journal").try_exists()? {
+            return Err(io::Error::other("unfinished gateway store swap"));
+        }
         let path = dir.join(DB);
         if !path.try_exists()? {
             if required || (dir.try_exists()? && fs::read_dir(dir)?.next().is_some()) {
@@ -289,7 +305,7 @@ pub fn apply(p: &Paths, bin: &Path, version: &str, setup: bool) -> io::Result<()
         .map_err(io::Error::other)?
         .as_nanos();
     let slot = format!("{version}~{id}");
-    let mut staged = Scratch::new(p.versions.join(&slot))?;
+    let mut staged = Scratch::new(p.versions.join(format!(".stage-{slot}")))?;
     let dest = staged.path.join("bin");
     create_private_dir(&dest)?;
     for name in OWNED_BINS {
@@ -306,18 +322,22 @@ pub fn apply(p: &Paths, bin: &Path, version: &str, setup: bool) -> io::Result<()
     let reader = prove(&source, generated, &staged.path)?;
     sessions(p, setup)?;
     reader.unchanged()?;
-    // Each platform returns success exactly at selector replacement.
-    let service = cutover(p, &slot, &reader)?;
-    staged.committed = true; // the selector now owns this generation
-    drop(reader);
+    let service = Service::plan(p)?;
+    #[cfg(windows)]
+    fs::write(staged.path.join("service-task"), service.candidate())?;
+    durable::sync_tree(&staged.path)?;
+    let generation = p.versions.join(&slot);
+    durable::rename(&staged.path, &generation)?;
+    staged.path = generation;
+    #[cfg(unix)]
+    durable::sync_dirs(&p.root)?;
+
+    let pending = Pending { slot, service };
+    pending.commit(p, &mut staged, reader)?;
     if reinstall && previous.is_some() {
-        let _ = fs::remove_file(p.root.join("detached"));
+        durable::remove(&p.root.join("detached"))?;
     }
-    service.start(p).map_err(|e| {
-        io::Error::other(format!(
-            "committed {slot}, public service needs attention: {e}"
-        ))
-    })?;
+    pending.admit(p)?;
     if generated {
         if let Err(e) = fs::remove_dir_all(&source) {
             eprintln!(
@@ -330,24 +350,75 @@ pub fn apply(p: &Paths, bin: &Path, version: &str, setup: bool) -> io::Result<()
 }
 
 #[cfg(unix)]
-struct Service;
+fn publish(p: &Paths, slot: &str, tmp: &Path, source: &Source) -> io::Result<()> {
+    std::os::unix::fs::symlink(p.versions.join(slot).canonicalize()?, tmp)?;
+    durable::sync_dir(&p.root)?;
+    source.unchanged()?;
+    fs::rename(tmp, &p.current)?;
+    confirm(p, slot)
+}
 
 #[cfg(unix)]
-fn cutover(p: &Paths, slot: &str, source: &Source) -> io::Result<Service> {
-    if !systemd_ok() {
-        return Err(io::Error::other(
-            "systemd --user unavailable — activation skipped",
-        ));
+fn confirm(p: &Paths, _slot: &str) -> io::Result<()> {
+    durable::sync_dir(&p.root)
+}
+
+#[cfg(unix)]
+fn disarm(p: &Paths) -> io::Result<()> {
+    durable::remove(&p.units.join("default.target.wants").join(RECOVERY))?;
+    durable::remove(&p.units.join(RECOVERY))
+}
+
+#[cfg(unix)]
+const RECOVERY: &str = "reposuite-recover.service";
+
+#[cfg(unix)]
+type Service = Snapshot;
+
+#[cfg(unix)]
+impl Service {
+    fn plan(p: &Paths) -> io::Result<Self> {
+        if !systemd_ok() {
+            return Err(io::Error::other(
+                "systemd --user unavailable — activation skipped",
+            ));
+        }
+        fs::create_dir_all(p.units.join("default.target.wants"))?;
+        snapshot(p)
     }
-    let snap = snapshot(p)?;
-    let swap = || {
+
+    fn prepare(&self, p: &Paths, generation: &Path) -> io::Result<()> {
+        // Independent of current, gateway.env and any partially retired
+        // unit. Type=simple lets replay synchronously restart old units.
+        let unit = format!(
+            r#"[Unit]
+Description=Recover interrupted RepoSuite update
+After=reposuited.service reposuite-gateway.service reposuite-relay.service
+
+[Service]
+Type=simple
+Environment="XDG_DATA_HOME={}"
+Environment="XDG_CONFIG_HOME={}"
+ExecStart="{}/bin/reposuite" recover-update
+Restart=on-failure
+RestartSec=3
+"#,
+            p.root.parent().unwrap().display(),
+            p.units.parent().unwrap().parent().unwrap().display(),
+            generation.display()
+        );
+        durable::write(&p.units.join(RECOVERY), unit.as_bytes())?;
+        let wants = p.units.join("default.target.wants");
+        std::os::unix::fs::symlink(format!("../{RECOVERY}"), wants.join(RECOVERY))?;
+        durable::sync_dirs(&wants)?;
+
         for old in OLD_UNITS {
             let path = p.units.join(old);
             if path.try_exists()? {
                 if !svc("disable", &["--now", old]) {
                     return Err(io::Error::other("cannot retire old user service"));
                 }
-                fs::remove_file(path)?;
+                durable::remove(&path)?;
             }
         }
         if p.units.join(OWNED_UNITS[0]).try_exists()? && !svc("stop", &OWNED_UNITS) {
@@ -364,127 +435,29 @@ fn cutover(p: &Paths, slot: &str, source: &Source) -> io::Result<Service> {
         if !svc("daemon-reload", &[]) || !svc("enable", &["reposuited"]) {
             return Err(io::Error::other("cannot enable supervisor"));
         }
-        let tmp = p.root.join(format!(".current-{slot}"));
-        std::os::unix::fs::symlink(p.versions.join(slot).canonicalize()?, &tmp)?;
-        let result = source
-            .unchanged()
-            .and_then(|_| fs::rename(&tmp, &p.current));
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        result
-    };
-    if let Err(e) = swap() {
-        if !restore(p, &snap) {
-            return Err(io::Error::other(format!(
-                "{e}, RECOVERY FAILED for previous runtime"
-            )));
-        }
-        return Err(io::Error::other(format!("{e}, previous runtime restored")));
+        durable::sync_dirs(&wants)
     }
-    Ok(Service)
-}
 
-#[cfg(unix)]
-impl Service {
-    fn start(self, p: &Paths) -> io::Result<()> {
+    fn restore(&self, p: &Paths, boot: bool) -> io::Result<()> {
+        restore(p, self, boot)
+    }
+
+    fn start(&self, p: &Paths) -> io::Result<()> {
         if !svc("restart", &["reposuited"]) || !is_active("reposuited") || !health_wait(p) {
             return Err(io::Error::other("check reposuited.service"));
         }
         Ok(())
     }
-}
 
-#[cfg(windows)]
-struct Service {
-    old: Option<String>,
-    candidate: String,
-}
-
-#[cfg(windows)]
-fn cutover(p: &Paths, slot: &str, source: &Source) -> io::Result<Service> {
-    use service_windows as task;
-    let active = task::active(p);
-    let old = if task::exists() {
-        Some(task::current_name()?)
-    } else {
-        if active || selector(&p.current)?.is_some() {
-            return Err(io::Error::other("cannot identify previous task"));
-        }
-        None
-    };
-    let generation = p.versions.join(slot);
-    let exe = generation.join("bin/reposuite.exe");
-    let candidate = task::prepare(&exe)?;
-    let tmp = p.root.join(format!(".current-{slot}"));
-    let mut disabled = false;
-    let mut created_config = false;
-    let mut swap = || {
-        fs::write(generation.join("service-task"), &candidate)?;
-        let mut marker = task::create_private_file(&tmp)?;
-        marker.write_all(slot.as_bytes())?;
-        marker.sync_all()?;
-        drop(marker);
-        if active {
-            sessions(p, false)?;
-        }
-        source.unchanged()?;
-        created_config = task::write_config(p)?;
-        if let Some(name) = &old {
-            task::enable(name, false)?;
-            disabled = true;
-            task::stop_named(name, p)?;
-        }
-        source.unchanged()?;
-        windows::move_file(&tmp, &p.current)
-    };
-    if let Err(e) = swap() {
-        let _ = fs::remove_file(tmp);
-        let cleanup = task::remove_named(&candidate);
-        if created_config {
-            if let Err(err) = fs::remove_file(&p.env_file) {
-                eprintln!("reposuite: could not remove new configuration: {err}");
-            }
-        }
-        if disabled {
-            let name = old.as_ref().unwrap();
-            let restore = task::enable(name, true).and_then(|_| {
-                if active {
-                    task::start_named(name, p)
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(err) = restore {
-                return Err(io::Error::other(format!(
-                    "{e}, RECOVERY FAILED for {name}: {err}"
-                )));
-            }
-        }
-        return Err(io::Error::other(format!(
-            "{e}, previous task retained, candidate cleanup: {cleanup:?}"
-        )));
-    }
-    Ok(Service { old, candidate })
-}
-
-#[cfg(windows)]
-impl Service {
-    fn start(self, p: &Paths) -> io::Result<()> {
-        service_windows::start_named(&self.candidate, p)?;
-        if !health_wait(p) {
-            return Err(io::Error::other(format!(
-                "health failed for {}",
-                self.candidate
-            )));
-        }
-        if let Some(name) = self.old {
-            service_windows::remove_named(&name)
-                .map_err(|e| io::Error::other(format!("remove disabled task {name}: {e}")))?;
-        }
+    fn retire(&self) -> io::Result<()> {
         Ok(())
     }
 }
+
+#[cfg(windows)]
+mod scheduled;
+#[cfg(windows)]
+use scheduled::{confirm, disarm, publish, Service};
 
 #[cfg(test)]
 mod tests {
@@ -516,6 +489,15 @@ mod tests {
         assert!(source.unchanged().is_err());
         assert_eq!(revision(&live), 3);
         assert_eq!(revision(&copy), 2);
+    }
+
+    #[test]
+    fn pending_legacy_swap_is_not_an_empty_install() {
+        let root =
+            Scratch::new(env::temp_dir().join(format!("pending-swap-{}", std::process::id())))
+                .unwrap();
+        fs::write(root.path.join(".store.swap-journal"), "pending").unwrap();
+        assert!(Source::copy(&root.path.join("store"), &root.path, false).is_err());
     }
 
     #[test]

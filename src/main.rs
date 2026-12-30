@@ -344,30 +344,25 @@ NoNewPrivileges=yes
 WantedBy=default.target
 "#, p.env_file.display(), p.root.parent().unwrap().display(),
         p.socket.parent().unwrap().parent().unwrap().display(), bin.display());
-    fs::write(p.units.join(OWNED_UNITS[0]), unit)?;
-    // Environment defaults apply only on first install. Keep local overrides verbatim.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)] options.mode(0o600);
-    let mut config = match options.open(&p.env_file) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    #[cfg(unix)]
-    config.set_permissions(fs::Permissions::from_mode(0o600))?;
-    let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
-        .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
-    let host = gateway_label();
-    writeln!(config, "REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}")
+    if !p.env_file.try_exists()? {
+        let wss = env::var("REPOSUITE_CLOUD_WSS").or_else(|_| env::var("RSC_WS_URL"))
+            .unwrap_or_else(|_| "wss://app.reposuite.com/gateway".into());
+        let host = gateway_label();
+        let config = format!("REPOSUITE_CLOUD_WSS={wss}\nREPOSUITE_GATEWAY_LABEL={host}\n");
+        upgrade::durable::write(&p.env_file, config.as_bytes())?;
+    } else {
+        upgrade::durable::sync_file(&p.env_file)?;
+    }
+    upgrade::durable::write(&p.units.join(OWNED_UNITS[0]), unit.as_bytes())
 }
 
 #[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     config: Option<Vec<u8>>,
-    units: Vec<(&'static str, Option<Vec<u8>>)>,
-    active: Vec<&'static str>,
-    enabled: Vec<&'static str>,
+    units: Vec<Option<Vec<u8>>>,
+    active: Vec<String>,
+    enabled: Vec<String>,
 }
 #[cfg(unix)]
 fn snapshot(p: &Paths) -> std::io::Result<Snapshot> {
@@ -381,14 +376,14 @@ fn snapshot(p: &Paths) -> std::io::Result<Snapshot> {
         let content = match fs::read(p.units.join(unit)) {
             Ok(bytes) => {
                 let name = unit.trim_end_matches(".service");
-                if is_active(name) { snap.active.push(name); }
-                if svc("is-enabled", &[name]) { snap.enabled.push(name); }
+                if is_active(name) { snap.active.push(name.to_owned()); }
+                if svc("is-enabled", &[name]) { snap.enabled.push(name.to_owned()); }
                 Some(bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        snap.units.push((unit, content));
+        snap.units.push(content);
     }
     Ok(snap)
 }
@@ -432,39 +427,41 @@ fn kill_pids(pids: &[u32]) {
 }
 
 #[cfg(unix)]
-fn restore(p: &Paths, s: &Snapshot) -> bool {
-    let mut all = true;
-    let managed = systemd_ok();
-    if managed && p.units.join(OWNED_UNITS[0]).exists() {
-        all &= svc("disable", &["--now", OWNED_UNITS[0]]);
+fn restore(p: &Paths, s: &Snapshot, boot: bool) -> std::io::Result<()> {
+    use upgrade::durable;
+    if !systemd_ok() { return Err(std::io::Error::other("user manager unavailable")); }
+    // Replay must also work if systemd cannot load a torn shared unit.
+    // Restore the file before asking the manager to reload it.
+    if is_active("reposuited") && !svc("stop", &OWNED_UNITS) {
+        return Err(std::io::Error::other("cannot stop replacement unit"));
     }
-    match &s.config {
-        Some(bytes) if fs::read(&p.env_file).ok().as_ref() != Some(bytes) => {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)] options.mode(0o600);
-            all &= options.open(&p.env_file).and_then(|mut f| f.write_all(bytes)).is_ok();
-        }
-        None if p.env_file.exists() => all &= fs::remove_file(&p.env_file).is_ok(),
-        _ => (),
+    if !s.enabled.iter().any(|u| u == "reposuited") {
+        durable::remove(&p.units.join("default.target.wants").join(OWNED_UNITS[0]))?;
     }
-    for (u, content) in &s.units {
-        let path = p.units.join(u);
-        match content {
-            Some(c) => all &= fs::write(path, c).is_ok(),
-            None if path.exists() => all &= fs::remove_file(path).is_ok(),
-            None => (),
+    let restore_file = |path: &Path, contents: &Option<Vec<u8>>| match contents {
+        Some(bytes) if fs::read(path).ok().as_ref() == Some(bytes) => durable::sync_file(path),
+        Some(bytes) => durable::write(path, bytes),
+        None => durable::remove(path),
+    };
+    restore_file(&p.env_file, &s.config)?;
+    for (unit, contents) in OWNED_UNITS.into_iter().chain(OLD_UNITS).zip(&s.units) {
+        restore_file(&p.units.join(unit), contents)?;
+    }
+    let enabled: Vec<_> = s.enabled.iter().map(String::as_str).collect();
+    let mut active: Vec<_> = s.active.iter().map(String::as_str).collect();
+    if boot {
+        for name in &enabled {
+            if !active.contains(name) { active.push(name); }
         }
     }
-    if managed {
-        all &= cmd_ok("systemctl", &["--user", "daemon-reload"]);
-        if !s.enabled.is_empty() { all &= svc("enable", &s.enabled); }
-        if !s.active.is_empty() {
-            all &= svc("restart", &s.active);
-            all &= s.active.iter().all(|u| is_active(u));
-        }
-    } else if !s.active.is_empty() || !s.enabled.is_empty() { all = false; }
-    all
+    if !svc("daemon-reload", &[]) || (!enabled.is_empty() && !svc("enable", &enabled)) {
+        return Err(std::io::Error::other("cannot enable previous units"));
+    }
+    durable::sync_dirs(&p.units.join("default.target.wants"))?;
+    if !active.is_empty() && (!svc("restart", &active) || !active.iter().all(|u| is_active(u))) {
+        return Err(std::io::Error::other("cannot restart previous units"));
+    }
+    Ok(())
 }
 // Require a responding local API even before pairing or cloud connectivity.
 fn health_wait(p: &Paths) -> bool {
@@ -1355,11 +1352,18 @@ fn main() {
                 }
             }
             if !p.root.exists() { mkdir700(&p.root); }
-            Some(upgrade::lock(&p))
+            let lock = upgrade::lock(&p);
+            upgrade::recover(&p, false).unwrap_or_else(|e| die(&e.to_string()));
+            Some(lock)
         }
         _ => None,
     };
     match sub.as_slice() {
+        #[cfg(unix)]
+        ["recover-update"] => {
+            let _lock = upgrade::lock(&p);
+            upgrade::recover(&p, true).unwrap_or_else(|e| die(&e.to_string()));
+        }
         ["supervise-check", id] if id.parse::<u32>().is_ok() => {
             supervisor::run(&upgrade::private_paths(id), true).unwrap_or_else(|e| die(&e.to_string()))
         }

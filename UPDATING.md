@@ -23,6 +23,11 @@ and switches the binaries and proven store together. If the CLI reports a
 Repair that generation before resuming work. A public client may already have
 written data. On Linux inspect `journalctl --user -u reposuited.service`.
 
+If the installer is interrupted during the switch, the next user service
+startup or Windows boot or logon trigger recovers the selected runtime.
+`reposuite start` also checks for an interrupted switch before starting.
+Leave the generation directories and pending update file in place.
+
 ## State and rollback
 
 The installation root is `${XDG_DATA_HOME:-$HOME/.local/share}/reposuite` on
@@ -48,7 +53,8 @@ commit boundary and failure handling.
 
 Setup and updates check the effective administrator token and exercise a
 temporary S4U task. A successful probe selects an unattended boot trigger.
-Otherwise the supervisor starts on interactive logon. `reposuite doctor`
-reports the mode. The staged task checks the activation marker before it can
+Without S4U, new installations use interactive logon. An existing unattended
+installation keeps its old task if the replacement cannot run at boot.
+`reposuite doctor` reports the mode. The staged task checks the activation marker before it can
 start public workers. If retiring a disabled old task fails, the CLI names
 the task to remove.
