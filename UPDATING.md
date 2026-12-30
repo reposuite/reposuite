@@ -18,6 +18,28 @@ reposuite uninstall        # remove units + activation; state preserved
 reposuite purge-state      # explicit full state removal
 ```
 
+## Windows service mode
+
+Windows setup and updates check the effective token for membership in the
+Administrators group. For an administrator, the CLI also registers and
+runs a temporary, disabled-trigger S4U task using its `version` command.
+This exercises Task Scheduler registration and a real batch logon, including
+group and deny policies; checking an account's direct rights alone would miss
+those policies. The temporary task is removed after the probe. If the probe
+does not succeed, the CLI selects a logon-trigger task with an interactive
+token. Otherwise it selects an unattended boot-trigger task with S4U.
+`reposuite doctor` reports the registered mode. A logon-mode service requires
+the user to sign in after a reboot.
+
+Updates register separate candidate and readiness tasks before stopping the
+existing service. Their triggers remain disabled during staging. The old task
+definition is retained if staging or pre-admission readiness fails; recovery
+attempts to restart it if it was running. Once the public service starts,
+automatic store rollback is disabled because clients may have written data.
+An error after that point reports the retained old task and the candidate for
+operator inspection. If retiring the old task fails after activation, the CLI
+reports both the active new service and the old task that needs removal.
+
 ## Beta.2 store migration on Linux
 
 Use the new package's `reposuite update apply`. Leave the user service under

@@ -11,12 +11,18 @@ fn username() -> io::Result<String> {
 }
 fn name() -> io::Result<String> { Ok(format!("RepoSuite Supervisor ({})", username()?)) }
 fn escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
-fn xml(exe: &Path, account: &str, arguments: &str) -> io::Result<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Boot, Logon }
+fn xml(exe: &Path, account: &str, arguments: &str, mode: Mode, enabled: bool) -> io::Result<String> {
     let exe = exe.to_str().ok_or_else(|| io::Error::other("executable path is not Unicode"))?;
+    let (trigger, logon) = match mode {
+        Mode::Boot => (format!("<BootTrigger><Enabled>{enabled}</Enabled></BootTrigger>"), "S4U"),
+        Mode::Logon => (format!("<LogonTrigger><Enabled>{enabled}</Enabled><UserId>{}</UserId></LogonTrigger>", escape(account)), "InteractiveToken"),
+    };
     Ok(format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{account}</UserId><LogonType>S4U</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Triggers>{trigger}</Triggers>
+  <Principals><Principal id="Author"><UserId>{account}</UserId><LogonType>{logon}</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Hidden>true</Hidden><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>
   <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
 </Task>"#, account=escape(account), exe=escape(exe), arguments=escape(arguments)))
@@ -168,22 +174,138 @@ fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
     let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
     if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed: {}{}", String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
 }
-fn task(action: &str) -> io::Result<()> {
-    let name = name()?;
+fn task_named(action: &str, name: &str) -> io::Result<()> {
     run(&[action.as_ref(), "/TN".as_ref(), name.as_ref()])
 }
+fn marker() -> PathBuf { super::paths().root.join("service-task") }
+pub fn current_name() -> io::Result<String> {
+    match fs::read_to_string(marker()) {
+        Ok(s) => {
+            let prefix = format!("{} - ", name()?);
+            if !s.starts_with(&prefix) || s.len() == prefix.len() || !s[prefix.len()..].chars().all(|c| c.is_ascii_digit() || c == '-') {
+                return Err(io::Error::other("invalid service task marker"));
+            }
+            Ok(s)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => name(),
+        Err(e) => Err(e),
+    }
+}
+fn task(action: &str) -> io::Result<()> { task_named(action, &current_name()?) }
 pub fn exists() -> bool { task("/Query").is_ok() }
-pub fn install(exe: &Path) -> io::Result<()> {
-    install_with_args(exe, "supervise")
+fn fresh_name() -> io::Result<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    Ok(format!("{} - {}-{now}", name()?, std::process::id()))
 }
-pub fn install_check(exe: &Path, id: u32) -> io::Result<()> {
-    install_with_args(exe, &format!("supervise-check {id}"))
+fn register(name: &str, exe: &Path, args: &str, mode: Mode, enabled: bool, replace: bool) -> io::Result<()> {
+    let temp = private_xml(&xml(exe, &user_sid()?, args, mode, enabled)?)?;
+    // Initial registration never uses /F; replacement is only for the staged candidate.
+    if replace { run(&["/Create".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()]) }
+    else { run(&["/Create".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()]) }
 }
-fn install_with_args(exe: &Path, args: &str) -> io::Result<()> {
-    let account = user_sid()?;
-    let temp = private_xml(&xml(exe, &account, args)?)?;
-    let name = name()?;
-    run(&["/Create".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), temp.0.as_os_str()])
+pub fn remove_named(name: &str) -> io::Result<()> {
+    run(&["/Delete".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref()])
+}
+fn admin_token() -> io::Result<bool> {
+    use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid};
+    let mut sid = [0u32; 17];
+    let mut len = std::mem::size_of_val(&sid) as u32;
+    unsafe {
+        if CreateWellKnownSid(WinBuiltinAdministratorsSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len) == 0 { return Err(io::Error::last_os_error()); }
+        let mut member = 0;
+        if CheckTokenMembership(std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut member) == 0 { return Err(io::Error::last_os_error()); }
+        Ok(member != 0)
+    }
+}
+// The effective token and an actual S4U logon exercise inherited rights, deny
+// rights and local policy. A successful registration by itself does not.
+fn boot_capable() -> io::Result<bool> {
+    if !admin_token()? { return Ok(false); }
+    let probe = fresh_name()?;
+    let exe = env::current_exe()?;
+    if register(&probe, &exe, "version", Mode::Boot, false, false).is_err() { return Ok(false); }
+    let result: io::Result<bool> = (|| {
+        task_named("/Run", &probe)?;
+        let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $deadline=(Get-Date).AddSeconds(15); do { $t=Get-ScheduledTask -TaskName $env:REPOSUITE_PROBE; $i=Get-ScheduledTaskInfo -TaskName $env:REPOSUITE_PROBE; if ($i.LastRunTime.Year -gt 2000 -and $t.State -ne 'Running' -and $t.State -ne 'Queued') { if ($i.LastTaskResult -eq 0) { exit 0 } else { exit 1 } }; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $deadline); exit 1"])
+            .env("REPOSUITE_PROBE", &probe).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
+        Ok(output.status.success())
+    })();
+    remove_named(&probe).map_err(|e| io::Error::other(format!("cannot remove preflight task {probe}: {e}")))?;
+    Ok(result.unwrap_or(false))
+}
+pub fn prepare(exe: &Path, args: &str) -> io::Result<(String, Mode)> {
+    let mode = if boot_capable()? { Mode::Boot } else { Mode::Logon };
+    Ok((prepare_mode(exe, args, mode)?, mode))
+}
+pub fn prepare_mode(exe: &Path, args: &str, mode: Mode) -> io::Result<String> {
+    let candidate = fresh_name()?;
+    register(&candidate, exe, args, mode, false, false)?;
+    Ok(candidate)
+}
+// Keep the ordering in one place so failures can be tested without changing a
+// real installation. Cleanup is restricted to newly registered task names.
+pub fn stage_before_stop<P, C, S, R>(gated: bool, had_task: bool, prepare: P, check: C, stop: S, remove: R) -> Result<(String, Mode, Option<String>), String>
+where P: FnOnce() -> io::Result<(String, Mode)>, C: FnOnce(Mode) -> io::Result<String>,
+      S: FnOnce() -> io::Result<()>, R: Fn(&str) -> io::Result<()> {
+    let (candidate, mode) = prepare().map_err(|e| format!("cannot register new service: {e}; previous task untouched"))?;
+    let readiness = if gated {
+        match check(mode) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let cleanup = remove(&candidate);
+                return Err(format!("cannot register readiness task: {e}; previous task untouched; candidate cleanup: {cleanup:?}"));
+            }
+        }
+    } else { None };
+    if had_task {
+        if let Err(e) = stop() {
+            let cleanup = remove(&candidate);
+            let check_cleanup = readiness.as_ref().map(|t| remove(t));
+            return Err(format!("cannot stop previous service: {e}; previous task retained; candidate cleanup: {cleanup:?}; readiness cleanup: {check_cleanup:?}"));
+        }
+    }
+    Ok((candidate, mode, readiness))
+}
+pub fn cleanup_candidates<S, R>(candidate: &str, readiness: Option<&str>, check_running: bool, candidate_running: bool, stop: S, remove: R) -> io::Result<()>
+where S: Fn(&str, bool) -> io::Result<()>, R: Fn(&str) -> io::Result<()> {
+    if check_running {
+        let name = readiness.ok_or_else(|| io::Error::other("running readiness task is unknown"))?;
+        stop(name, true)?;
+    }
+    if candidate_running { stop(candidate, false)?; }
+    if let Some(name) = readiness { remove(name)?; }
+    remove(candidate)
+}
+// Only the newly created candidate may be overwritten; its trigger is kept
+// disabled until readiness succeeds, so an interrupted staging step cannot
+// start an uncommitted runtime at boot or logon.
+pub fn publish(candidate: &str, exe: &Path, mode: Mode) -> io::Result<()> {
+    register(candidate, exe, "supervise", mode, true, true)
+}
+pub fn mode_for(name: &str) -> io::Result<Mode> {
+    let output = Command::new("schtasks.exe").args(["/Query", "/TN", name, "/XML"]).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
+    if !output.status.success() { return Err(io::Error::other("cannot query scheduled task XML")); }
+    let text = if output.stdout.starts_with(&[0xff, 0xfe]) || output.stdout.get(1) == Some(&0) {
+        String::from_utf16_lossy(&output.stdout.chunks_exact(2).map(|b| u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>())
+    } else { String::from_utf8_lossy(&output.stdout).into_owned() };
+    if text.contains("<BootTrigger") && text.contains("<LogonType>S4U</LogonType>") { Ok(Mode::Boot) }
+    else if text.contains("<LogonTrigger") && text.contains("<LogonType>InteractiveToken</LogonType>") { Ok(Mode::Logon) }
+    else { Err(io::Error::other("unrecognized service task mode")) }
+}
+pub fn mode() -> io::Result<Mode> { mode_for(&current_name()?) }
+pub fn commit(candidate: &str) -> io::Result<()> {
+    let tmp = marker().with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = create_private_file(&tmp)?;
+    let result = (|| { file.write_all(candidate.as_bytes())?; file.sync_all()?; drop(file); super::swap_windows::move_file(&tmp, &marker()) })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+#[cfg(test)]
+fn install(exe: &Path) -> io::Result<()> {
+    let (candidate, mode) = prepare(exe, "supervise")?;
+    if let Err(e) = publish(&candidate, exe, mode) { let _ = remove_named(&candidate); return Err(e); }
+    if let Err(e) = commit(&candidate) { let _ = remove_named(&candidate); return Err(e); }
+    Ok(())
 }
 pub fn supervisor_lock(p: &Paths) -> io::Result<fs::File> {
     fs::create_dir_all(&p.root)?;
@@ -206,17 +328,21 @@ fn wait(p: &Paths, want: bool) -> io::Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
 }
-pub fn start(p: &Paths) -> io::Result<()> { if !active(p) { task("/Run")?; wait(p, true)?; } Ok(()) }
+pub fn start_named(name: &str, p: &Paths) -> io::Result<()> { if !active(p) { task_named("/Run", name)?; wait(p, true)?; } Ok(()) }
+pub fn stop_named(name: &str, p: &Paths) -> io::Result<()> {
+    if let Err(e) = task_named("/End", name) { if active(p) { return Err(e); } }
+    wait(p, false)
+}
+pub fn start(p: &Paths) -> io::Result<()> { start_named(&current_name()?, p) }
 pub fn stop(p: &Paths) -> io::Result<()> {
     if !exists() { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
-    if let Err(e) = task("/End") { if active(p) { return Err(e); } }
-    wait(p, false)
+    stop_named(&current_name()?, p)
 }
 pub fn delete(p: &Paths) -> io::Result<()> {
     if !exists() { return Ok(()); }
     stop(p)?;
-    let name = name()?;
-    run(&["/Delete".as_ref(), "/F".as_ref(), "/TN".as_ref(), name.as_ref()])
+    remove_named(&current_name()?)?;
+    match fs::remove_file(marker()) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
 }
 
 #[cfg(test)]
@@ -224,9 +350,72 @@ mod tests {
     use super::*;
     #[test]
     fn xml_escapes_values_and_sets_required_options() {
-        let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b", "supervise").unwrap();
+        let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b", "supervise", Mode::Boot, true).unwrap();
         for part in ["a &amp; b", "a&lt;b", "<BootTrigger><Enabled>true</Enabled></BootTrigger>", "<LogonType>S4U</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>", "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "<Hidden>true</Hidden>", "<Interval>PT1M</Interval>", "<Count>999</Count>"] { assert!(s.contains(part), "missing {part}"); }
         assert!(!s.contains("<LogonTrigger>"));
+        let logon = xml(Path::new(r"C:\test.exe"), "DOMAIN\\a<b", "supervise", Mode::Logon, false).unwrap();
+        assert!(logon.contains("<LogonTrigger>"));
+        assert!(logon.contains("<Enabled>false</Enabled>"));
+        assert!(logon.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(!logon.contains("<BootTrigger>"));
+    }
+
+    #[test]
+    fn registration_failures_never_stop_or_remove_the_previous_task() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let fail = || io::Error::other("injected failure");
+        let result = stage_before_stop(true, true,
+            || { events.borrow_mut().push("register candidate"); Err(fail()) },
+            |_| { events.borrow_mut().push("register check"); Ok("check".into()) },
+            || { events.borrow_mut().push("stop old"); Ok(()) },
+            |_| { events.borrow_mut().push("remove"); Ok(()) });
+        assert!(result.is_err());
+        assert_eq!(*events.borrow(), ["register candidate"]);
+        events.borrow_mut().clear();
+        let result = stage_before_stop(true, true,
+            || { events.borrow_mut().push("register candidate"); Ok(("candidate".into(), Mode::Logon)) },
+            |_| { events.borrow_mut().push("register check"); Err(fail()) },
+            || { events.borrow_mut().push("stop old"); Ok(()) },
+            |name| { assert_eq!(name, "candidate"); events.borrow_mut().push("remove candidate"); Ok(()) });
+        assert!(result.is_err());
+        assert_eq!(*events.borrow(), ["register candidate", "register check", "remove candidate"]);
+    }
+
+    #[test]
+    fn stop_follows_both_registrations_and_failure_cleans_only_candidates() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let result = stage_before_stop(true, true,
+            || { events.borrow_mut().push("candidate".to_owned()); Ok(("new".into(), Mode::Boot)) },
+            |mode| { assert_eq!(mode, Mode::Boot); events.borrow_mut().push("check".to_owned()); Ok("check-task".into()) },
+            || { events.borrow_mut().push("stop".to_owned()); Err(io::Error::other("injected")) },
+            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) });
+        assert!(result.is_err());
+        assert_eq!(*events.borrow(), ["candidate", "check", "stop", "remove new", "remove check-task"]);
+    }
+
+    #[test]
+    fn recovery_never_stops_or_removes_the_old_task() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        cleanup_candidates("new", Some("check"), true, true,
+            |name, private| { events.borrow_mut().push(format!("stop {name} {private}")); Ok(()) },
+            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) }).unwrap();
+        assert_eq!(*events.borrow(), ["stop check true", "stop new false", "remove check", "remove new"]);
+        events.borrow_mut().clear();
+        let result = cleanup_candidates("new", Some("check"), true, true,
+            |name, _| { events.borrow_mut().push(format!("stop {name}")); Err(io::Error::other("injected")) },
+            |name| { events.borrow_mut().push(format!("remove {name}")); Ok(()) });
+        assert!(result.is_err());
+        assert_eq!(*events.borrow(), ["stop check"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_boot_capability_probe() {
+        assert!(admin_token().unwrap(), "test requires an elevated administrator token");
+        assert!(boot_capable().unwrap(), "the disposable S4U task could not run");
     }
 
     #[test]

@@ -793,70 +793,100 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 
 #[cfg(windows)]
 fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
+    use std::cell::Cell;
     let previous = current_version(p);
     let had_task = service_windows::exists();
     let was_active = service_windows::active(p);
-    let previous_exe = previous.as_ref().map(|v| p.versions.join(v).join("bin/reposuite.exe"));
-    if had_task && previous_exe.as_ref().is_none_or(|exe| !exe.is_file()) {
+    let old = service_windows::current_name().unwrap_or_else(|e| die(&format!("cannot identify previous task: {e}")));
+    if had_task && previous.as_ref().is_none_or(|v| !p.versions.join(v).join("bin/reposuite.exe").is_file()) {
         die("cannot determine previous service executable");
     }
     let exe = bin.join("reposuite.exe");
     if !exe.is_file() { die("target service executable is missing"); }
-    if had_task { service_windows::stop(p).unwrap_or_else(|e| die(&format!("cannot stop previous service: {e}"))); }
     let gated = !rollback && p.gateway.join("store/host.sqlite3").try_exists()
         .unwrap_or_else(|e| die(&format!("cannot inspect gateway store: {e}")));
+    // Register both tasks before stopping the old task. Neither uses /F.
+    let (candidate, mode, check_task) = service_windows::stage_before_stop(
+        gated, had_task,
+        || service_windows::prepare(&exe, "supervise"),
+        |mode| service_windows::prepare_mode(&exe, &format!("supervise-check {}", std::process::id()), mode),
+        || service_windows::stop_named(&old, p), service_windows::remove_named,
+    ).unwrap_or_else(|e| {
+        let restart = if was_active { service_windows::start_named(&old, p) } else { Ok(()) };
+        die(&format!("{e}; previous service restart: {restart:?}"));
+    });
     let migration = if gated {
-        Some(upgrade::Migration::begin(p).unwrap_or_else(|e| {
-            if was_active { service_windows::start(p).unwrap_or_else(|restore| die(&format!("RECOVERY FAILED — cannot restart previous service: {restore}"))); }
-            die(&format!("snapshot inspection: {e}"))
-        }))
-    } else { None };
-    let check = upgrade::private_paths(&std::process::id().to_string());
-    let fail = |reason: &str| -> ! {
-        if service_windows::exists() {
-            let running = if service_windows::active(&check) { &check } else { p };
-            service_windows::delete(running).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — {reason}; cannot stop service: {e}")));
-        }
-        if service_windows::active(&check) || service_windows::active(p) { die("RECOVERY FAILED — service is still running"); }
-        if let Some(m) = &migration {
-            m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED — gateway restore: {e}")));
-        }
-        let _ = fs::remove_dir_all(&check.root);
-        let version_file = p.root.join("current-version");
-        if let Some(version) = &previous {
-            fs::write(version_file, version).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restore activation: {e}")));
-        } else if let Err(e) = fs::remove_file(version_file) {
-            if e.kind() != std::io::ErrorKind::NotFound { die(&format!("RECOVERY FAILED — cannot clear activation: {e}")); }
-        }
-        if let Some(exe) = &previous_exe {
-            if had_task {
-                service_windows::install(exe).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restore task: {e}")));
-                if was_active {
-                    service_windows::start(p).unwrap_or_else(|e| die(&format!("RECOVERY FAILED — cannot restart previous service: {e}")));
-                    if !health_wait(p, false) { die("RECOVERY FAILED — previous service did not become ready"); }
-                }
+        match upgrade::Migration::begin(p) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                let cleanup = service_windows::remove_named(&candidate);
+                let check_cleanup = check_task.as_ref().map(|t| service_windows::remove_named(t));
+                let restart = if was_active { service_windows::start_named(&old, p) } else { Ok(()) };
+                die(&format!("snapshot inspection: {e}; previous task retained; restart: {restart:?}; candidate cleanup: {cleanup:?}; readiness cleanup: {check_cleanup:?}"));
             }
         }
-        die(&format!("{reason} — previous runtime restored"));
+    } else { None };
+    let check = upgrade::private_paths(&std::process::id().to_string());
+    let check_removed = Cell::new(false);
+    let version_written = Cell::new(false);
+    let fail = |reason: &str| -> ! {
+        service_windows::cleanup_candidates(&candidate,
+            if check_removed.get() { None } else { check_task.as_deref() },
+            service_windows::active(&check), service_windows::active(p),
+            |name, private| service_windows::stop_named(name, if private { &check } else { p }),
+            service_windows::remove_named,
+        ).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - {reason}; cannot clean staged tasks: {e}; previous task retained")));
+        if let Some(m) = &migration { m.recover().unwrap_or_else(|e| die(&format!("RECOVERY FAILED - gateway restore: {e}; previous task retained"))); }
+        let _ = fs::remove_dir_all(&check.root);
+        if version_written.get() {
+            let path = p.root.join("current-version");
+            if let Some(v) = &previous { fs::write(path, v).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - cannot restore activation: {e}"))); }
+            else if let Err(e) = fs::remove_file(path) { if e.kind() != std::io::ErrorKind::NotFound { die(&format!("RECOVERY FAILED - cannot clear activation: {e}")); } }
+        }
+        if was_active {
+            service_windows::start_named(&old, p).unwrap_or_else(|e| die(&format!("RECOVERY FAILED - cannot restart previous service: {e}; previous task retained")));
+            if !health_wait(p, false) { die("RECOVERY FAILED - previous service did not become ready; previous task retained"); }
+        }
+        die(&format!("{reason} - previous task retained{}", if was_active { " and restarted" } else { "" }));
     };
     if gated {
-        if service_windows::create_gateway_directory(&check.root).is_err() { fail("cannot isolate readiness check"); }
-        mkdir700(&check.gateway);
-        mkdir700(&check.relay);
-        if let Err(e) = service_windows::install_check(&exe, std::process::id()) { fail(&format!("cannot install readiness check: {e}")); }
-        if let Err(e) = service_windows::start(&check) { fail(&format!("cannot start readiness check: {e}")); }
+        if let Err(e) = service_windows::create_gateway_directory(&check.root) { fail(&format!("cannot isolate readiness check: {e}")); }
+        if let Err(e) = create_private_dir(&check.gateway) { fail(&format!("cannot create readiness gateway directory: {e}")); }
+        if let Err(e) = create_private_dir(&check.relay) { fail(&format!("cannot create readiness relay directory: {e}")); }
+        let t = check_task.as_ref().unwrap();
+        if let Err(e) = service_windows::start_named(t, &check) { fail(&format!("cannot start readiness check: {e}")); }
         if !health_wait(&check, true) { fail("readiness check failed"); }
-        if let Err(e) = service_windows::stop(&check) { fail(&format!("cannot stop readiness check: {e}")); }
+        if let Err(e) = service_windows::stop_named(t, &check) { fail(&format!("cannot stop readiness check: {e}")); }
+        if let Err(e) = service_windows::remove_named(t) { fail(&format!("cannot remove readiness task: {e}")); }
+        check_removed.set(true);
         let _ = fs::remove_dir_all(&check.root);
     }
-    if let Err(e) = service_windows::install(&exe) { fail(&format!("cannot install service: {e}")); }
-    if let Err(e) = fs::write(p.root.join("current-version"), version) { fail(&format!("cannot record activation: {e}")); }
-    if gated {
-        if let Err(e) = service_windows::start(p) { die(&format!("public start failed — automatic rollback disabled: {e}")); }
-        if !health_wait(p, false) { die("public start failed — automatic rollback disabled"); }
-    } else {
-        if let Err(e) = service_windows::start(p) { fail(&format!("cannot start service: {e}")); }
-        if !health_wait(p, true) { fail("service health verification failed"); }
+    // Public admission can migrate the store; it is not safe to undo it after admission.
+    if let Err(e) = service_windows::start_named(&candidate, p) {
+        if gated { die(&format!("public start failed: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
+        fail(&format!("cannot start service: {e}"));
+    }
+    if !health_wait(p, !gated) {
+        if gated { die(&format!("public health check failed; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
+        fail("service health verification failed");
+    }
+    if let Err(e) = service_windows::publish(&candidate, &exe, mode) {
+        if gated { die(&format!("cannot enable candidate trigger: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
+        fail(&format!("cannot enable candidate trigger: {e}"));
+    }
+    version_written.set(true);
+    if let Err(e) = fs::write(p.root.join("current-version"), version) {
+        if gated { die(&format!("cannot record activation: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
+        fail(&format!("cannot record activation: {e}"));
+    }
+    if let Err(e) = service_windows::commit(&candidate) {
+        if gated { die(&format!("cannot activate service task: {e}; previous task retained; automatic store rollback disabled; candidate task: {candidate}")); }
+        fail(&format!("cannot activate service task: {e}"));
+    }
+    if had_task {
+        if let Err(e) = service_windows::remove_named(&old) {
+            die(&format!("new service is active, but previous task {old} could not be removed: {e}; remove it to avoid duplicate starts"));
+        }
     }
 }
 
@@ -1305,6 +1335,12 @@ fn cmd_doctor(p: &Paths) -> i32 {
     chk("systemd --user", systemd_ok());
     #[cfg(windows)]
     chk("scheduled task installed", service_windows::exists());
+    #[cfg(windows)]
+    match service_windows::mode() {
+        Ok(service_windows::Mode::Boot) => println!("  info: service mode: boot (unattended)"),
+        Ok(service_windows::Mode::Logon) => println!("  info: service mode: logon"),
+        Err(e) => println!("  info: service mode unavailable: {e}"),
+    }
     println!(" services:");
     chk("reposuited active", is_active("reposuited"));
     chk("relay API reachable", relay_probe(p).is_some());
