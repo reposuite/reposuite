@@ -80,3 +80,100 @@ PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/
 ```
 
 It exited 0: the classifier test passed (1 passed, 0 failed), and the three integration test binaries had no matching tests. This result does not validate the Windows PowerShell query or live scheduler integration. No code change was made because no relevant failure was observed.
+
+## Linux classifier at e4a960b (2026-12-31)
+
+A clean checkout of `e4a960b6c85d6c5e762e745bab24fb2c2c9d007d` was tested on Linux with writable worktree-local target and temporary directories. The command and complete combined output follow; its exit code was 0.
+
+```sh
+PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target/validation-tmp" TEMP="$PWD/target/validation-tmp" TMP="$PWD/target/validation-tmp" cargo test classifies_only_the_reserved_missing_status_as_absent -- --nocapture
+```
+
+```text
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling stable_deref_trait v1.2.1
+   Compiling litemap v0.8.3
+   Compiling utf_types v1.0.0
+   Compiling writeable v0.6.4
+   Compiling version_check v0.9.5
+   Compiling zerocopy v0.8.66
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+   Compiling smallvec v1.16.7
+   Compiling find-msvc-tools v0.1.18
+   Compiling cfg-if v1.0.5
+   Compiling shlex v2.0.1
+   Compiling once_cell v1.21.4
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling cc v1.15.0
+   Compiling libc v0.2.191
+   Compiling percent-encoding v2.3.2
+   Compiling serde_json v1.0.154
+   Compiling memchr v2.8.3
+   Compiling fallible-iterator v0.3.0
+   Compiling utf8_iter v1.1.0
+   Compiling ahash v0.8.17
+   Compiling itoa v1.0.18
+   Compiling form_urlencoded v1.2.3
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling bitflags v2.13.2
+   Compiling syn v3.0.9
+   Compiling hostname v0.4.2
+   Compiling libsqlite3-sys v0.30.1
+   Compiling synstructure v0.14.0
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling hashbrown v0.14.5
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling zerovec v0.11.9
+   Compiling zerotrie v0.2.5
+   Compiling hashlink v0.9.1
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling rusqlite v0.32.1
+   Compiling reposuite v0.4.0 (/home/rseng/eng-contour/ws/worktrees/runs/prj_8de52e02e7c8d46de57250229beb0541/run-905ebc23b5e35d1d62e2d12cc34479b4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.47s
+     Running unittests src/main.rs (target/debug/build/reposuite/9d5095427780c8e5/out/reposuite-9d5095427780c8e5)
+
+running 1 test
+test scheduler_query::tests::classifies_only_the_reserved_missing_status_as_absent ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+
+     Running tests/local_debug_cli.rs (target/debug/build/reposuite/2a74ac4ff40253a5/out/local_debug_cli-2a74ac4ff40253a5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests/pairing.rs (target/debug/build/reposuite/3b7520e316f27549/out/pairing-3b7520e316f27549)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+     Running tests/supervisor.rs (target/debug/build/reposuite/901ebcabcd496d31/out/supervisor-901ebcabcd496d31)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+```
+
+The Windows tests, scheduler inventories, and independent cleanup verification remain outstanding; no authorized Windows host was identified and no Windows task was created in this run. This Linux result does not establish Windows correctness.
