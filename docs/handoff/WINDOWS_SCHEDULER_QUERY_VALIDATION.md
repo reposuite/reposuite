@@ -388,3 +388,9 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
 
 ```
+
+## Implementation run at d23676c (2026-12-31)
+
+This run started from clean chain head `d23676c5288abafb948d85f86295f5be7a286e8e` on Linux host `devin-box`. The supplied context identifies no accessible, authorized non-production Windows host other than the excluded owner PC. No eligible Windows host identity or authorization could be established from the supplied context.
+
+Both required Windows tests, `scheduler_query_runs_powershell_and_classifies_failures_by_scope` and `scheduler_query_live_missing_and_existing_task`, are blocked and were not run. The exact tested Windows revision and environment, complete stdout and stderr and exit codes for both tests, before and after scheduler inventories and their comparison, printed disposable task name, and independent exact-name absence verification are all unavailable. No Windows task was created by this run. No tests were run and no code was changed. Windows validation remains outstanding until access and authorization for an eligible native Windows host are established.
