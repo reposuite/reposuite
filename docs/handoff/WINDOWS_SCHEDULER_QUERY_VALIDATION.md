@@ -68,3 +68,15 @@ PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/
 ```
 
 It exited 0: the classifier test passed, with no failures; the other test binaries had no matching tests. This does not establish Windows behavior.
+
+## Implementation run at a915bf6 (2026-12-31)
+
+This run started from clean revision `a915bf62aa05c9a13b489a610993f9b9ad13b5e6` on Linux. No authorized non-production Windows host other than the owner PC or authorization evidence was identified in the provided context. Consequently neither Windows command above was run, and there are no Windows command outputs or exit codes, scheduler inventories, task identity, or independent cleanup verification for this run. No Windows scheduler task was created by this run. Windows validation remains blocked until an authorized host is available.
+
+The following Linux command used writable worktree-local target and temporary directories:
+
+```sh
+PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target/validation-tmp" TEMP="$PWD/target/validation-tmp" TMP="$PWD/target/validation-tmp" cargo test classifies_only_the_reserved_missing_status_as_absent -- --nocapture
+```
+
+It exited 0: the classifier test passed (1 passed, 0 failed), and the three integration test binaries had no matching tests. This result does not validate the Windows PowerShell query or live scheduler integration. No code change was made because no relevant failure was observed.
