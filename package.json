@@ -40,6 +40,6 @@
     "@reposuite/linux-x64": "0.4.0"
   },
   "scripts": {
-    "test": "node scripts/smoke-install.js && node scripts/test-lifecycle.js"
+    "test": "node scripts/test-launcher.js && node scripts/smoke-install.js && node scripts/test-lifecycle.js"
   }
 }

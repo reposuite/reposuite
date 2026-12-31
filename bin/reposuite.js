@@ -11,11 +11,17 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 function resolveBinary() {
-  const plat = `linux-${process.arch}`;
+  const os = { linux: 'linux', win32: 'win32' }[process.platform];
+  if (!os || process.arch !== 'x64') {
+    console.error(`reposuite: unsupported platform ${process.platform}-${process.arch}`);
+    process.exit(1);
+  }
+  const plat = `${os}-${process.arch}`;
+  const binary = process.platform === 'win32' ? 'reposuite.exe' : 'reposuite';
   const candidates = [
-    path.join(__dirname, '..', '..', '@reposuite', plat, 'bin', 'reposuite'), // hoisted sibling
-    path.join(__dirname, '..', 'node_modules', '@reposuite', plat, 'bin', 'reposuite'),
-    path.join(__dirname, '..', 'vendor', plat, 'reposuite'),
+    path.join(__dirname, '..', '..', '@reposuite', plat, 'bin', binary), // hoisted sibling
+    path.join(__dirname, '..', 'node_modules', '@reposuite', plat, 'bin', binary),
+    path.join(__dirname, '..', 'vendor', plat, binary),
   ];
   for (const c of candidates) if (c && fs.existsSync(c)) return c;
   console.error('reposuite: native CLI not found — is @reposuite/' + plat + ' installed?');
