@@ -31,8 +31,19 @@ mod tests {
     fn classifies_only_the_reserved_missing_status_as_absent() {
         assert!(classify(output(0)).unwrap());
         assert!(!classify(output(3)).unwrap());
-        let err = classify(output(1)).unwrap_err();
-        assert!(err.to_string().contains("access denied"));
-        assert!(classify(Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot launch"))).is_err());
+        for code in [1, 2, 4, 255] {
+            let err = classify(output(code)).unwrap_err();
+            assert!(err.to_string().contains("access denied"), "exit code {code}: {err}");
+        }
+        let err = classify(Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot launch"))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminated_query_is_an_error() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = Output { status: std::process::ExitStatus::from_raw(9), stdout: vec![], stderr: b"terminated".to_vec() };
+        assert!(classify(Ok(output)).unwrap_err().to_string().contains("terminated"));
     }
 }
