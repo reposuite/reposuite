@@ -8,7 +8,16 @@ const { EventEmitter } = require('events');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'bin', 'reposuite.js'), 'utf8');
 
+function fixturePath(platform) {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function fixtureDir(platform) {
+  return fixturePath(platform).join(platform === 'win32' ? 'C:\\' : '/', 'install', 'reposuite', 'bin');
+}
+
 function launch(platform, arch, existing) {
+  const platformPath = fixturePath(platform);
   const checked = [];
   const errors = [];
   let launched;
@@ -17,9 +26,10 @@ function launch(platform, arch, existing) {
     on() {}, exit(code) { throw new Error(`exit ${code}`); },
   };
   const context = {
-    __dirname: '/install/reposuite/bin', process: fakeProcess,
+    __dirname: fixtureDir(platform), process: fakeProcess,
     console: { error: (...args) => errors.push(args.join(' ')) },
     require(name) {
+      if (name === 'path') return platformPath;
       if (name === 'fs') return { existsSync: p => { checked.push(p); return p === existing; } };
       if (name === 'child_process') return { spawn: (...args) => { launched = args; return new EventEmitter(); } };
       return require(name);
@@ -35,10 +45,12 @@ for (const [platform, packageName, binary] of [
   ['linux', 'linux-x64', 'reposuite'],
   ['win32', 'win32-x64', 'reposuite.exe'],
 ]) {
+  const platformPath = fixturePath(platform);
+  const dir = fixtureDir(platform);
   const candidates = [
-    `/install/@reposuite/${packageName}/bin/${binary}`,
-    `/install/reposuite/node_modules/@reposuite/${packageName}/bin/${binary}`,
-    `/install/reposuite/vendor/${packageName}/${binary}`,
+    platformPath.join(dir, '..', '..', '@reposuite', packageName, 'bin', binary),
+    platformPath.join(dir, '..', 'node_modules', '@reposuite', packageName, 'bin', binary),
+    platformPath.join(dir, '..', 'vendor', packageName, binary),
   ];
   for (let i = 0; i < candidates.length; i++) {
     const result = launch(platform, 'x64', candidates[i]);
