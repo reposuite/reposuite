@@ -12,3 +12,43 @@ cargo test scheduler_query_live_missing_and_existing_task -- --ignored --nocaptu
 The ignored test creates a uniquely named disabled task and attempts to remove it. Its cleanup guard suppresses deletion errors, and the test does not print the generated task name. Before running it, capture an appropriately scoped Task Scheduler inventory; compare it afterward, even if the test fails. Independently verify that the task created by the test is absent. If it remains, identify it positively before deleting it; do not remove unrelated tasks. Record the host authorization, inventory or task identity, cleanup evidence, complete outputs, and exit codes.
 
 If either test exposes a failure, fix it in the implementation worktree, rerun the relevant tests on the authorized host, and commit the fix. A successful Linux classifier test alone does not validate the PowerShell query or the live scheduler integration.
+
+## Linux classifier evidence (2026-12-31)
+
+At `c48720b2ebd440b270848cfa624e8c0ef39ee33a`, the following command ran on Linux after creating `target/validation-tmp`. The Rust toolchain was installed under `/home/rseng/.cargo/bin`, which was not in the initial PATH. An initial attempt without the PATH adjustment exited 127 with `/bin/bash: line 1: cargo: command not found`.
+
+```sh
+PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target/validation-tmp" cargo test classifies_only_the_reserved_missing_status_as_absent -- --nocapture
+```
+
+The command exited 0. Complete output from a repeat invocation:
+
+```text
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (target/debug/build/reposuite/9d5095427780c8e5/out/reposuite-9d5095427780c8e5)
+
+running 1 test
+test scheduler_query::tests::classifies_only_the_reserved_missing_status_as_absent ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+
+     Running tests/local_debug_cli.rs (target/debug/build/reposuite/2a74ac4ff40253a5/out/local_debug_cli-2a74ac4ff40253a5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests/pairing.rs (target/debug/build/reposuite/3b7520e316f27549/out/pairing-3b7520e316f27549)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+     Running tests/supervisor.rs (target/debug/build/reposuite/901ebcabcd496d31/out/supervisor-901ebcabcd496d31)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+```
+
+No authorized Windows host was available in this run. Neither Windows command was executed, and there is no scheduler inventory or independent cleanup evidence. The Windows validation above remains outstanding.
