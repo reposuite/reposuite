@@ -177,3 +177,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 ```
 
 The Windows tests, scheduler inventories, and independent cleanup verification remain outstanding; no authorized Windows host was identified and no Windows task was created in this run. This Linux result does not establish Windows correctness.
+
+## Implementation run at df1e9bf (2026-12-31)
+
+This run checked out `df1e9bf95786a07994284869522f9482bd86a803` on Linux. The supplied context identified no authorized non-production Windows host other than the owner PC or evidence of authorization. Both Windows commands remain unrun, so their output and exit codes, the before/after scheduler inventories, the disposable task identity, and independent cleanup verification are unavailable. No Windows task was created by this run. Windows validation remains blocked; no new test was run and no code behavior was changed.
