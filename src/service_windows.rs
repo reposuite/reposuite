@@ -170,7 +170,21 @@ pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn mock_scheduler() -> bool { env::var_os("REPOSUITE_TEST_SCHEDULER_LOG").is_some() }
 fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(log) = env::var_os("REPOSUITE_TEST_SCHEDULER_LOG") {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(log)?;
+        let args: Vec<_> = args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        writeln!(file, "{}", args.join("|"))?;
+        if let Some(i) = args.iter().position(|s| s == "/XML") {
+            let bytes = fs::read(&args[i + 1])?;
+            let text = String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
+            writeln!(file, "XML:{text}")?;
+        }
+        return Ok(());
+    }
     let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
     if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed ({}): {} {}", output.status, String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
 }
@@ -222,6 +236,8 @@ fn query_task(name: &str, factory: &str) -> io::Result<bool> {
         .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output())
 }
 pub fn exists() -> io::Result<bool> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(false); }
     query_task(&current_name()?, SCHEDULER_FACTORY)
 }
 fn fresh_name() -> io::Result<String> {
@@ -251,6 +267,8 @@ fn admin_token() -> io::Result<bool> {
 // The effective token and an actual S4U logon exercise inherited rights, deny
 // rights and local policy. A successful registration by itself does not.
 fn boot_capable() -> io::Result<bool> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(false); }
     if !admin_token()? { return Ok(false); }
     let probe = fresh_name()?;
     let exe = env::current_exe()?;
@@ -352,6 +370,8 @@ pub fn active(p: &Paths) -> bool {
     windows::lock_file(&file, true).is_err()
 }
 fn wait(p: &Paths, want: bool) -> io::Result<()> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(()); }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if active(p) == want { return Ok(()); }

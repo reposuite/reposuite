@@ -533,6 +533,8 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
 }
 // Require a responding local API even before pairing or cloud connectivity.
 fn health_wait(p: &Paths, inject: bool) -> bool {
+    #[cfg(all(test, windows))]
+    if service_windows::mock_scheduler() { return true; }
     if inject && env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let last = loop {
@@ -1688,6 +1690,8 @@ fn cmd_debug(p: &Paths, args: &[&str]) -> i32 {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(all(test, windows))]
+    let args = if env::var_os("REPOSUITE_TEST_SETUP_CHILD").is_some() { vec!["setup".into()] } else { args };
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let _lock = match sub.as_slice() {
@@ -1931,5 +1935,49 @@ mod debug_tests {
         let j = render_debug(&v, true);
         let back: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(back["action"], "paths");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_setup_dispatch_test {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn setup_activates_through_scheduler() {
+        if env::var_os("REPOSUITE_TEST_SETUP_CHILD").is_some() {
+            main();
+            return;
+        }
+        let root = env::temp_dir().join(format!("reposuite-setup-dispatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in OWNED_BINS { fs::write(bin.join(format!("{name}.exe")), b"fixture").unwrap(); }
+        let log = root.join("scheduler.log");
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "windows_setup_dispatch_test::setup_activates_through_scheduler", "--nocapture"])
+            .env("REPOSUITE_TEST_SETUP_CHILD", "1")
+            .env("REPOSUITE_TEST_SCHEDULER_LOG", &log)
+            .env("LOCALAPPDATA", &root)
+            .env("REPOSUITE_BIN", &bin)
+            .env_remove("REPOSUITE_FAULT_INJECT")
+            .output().unwrap();
+        assert!(output.status.success(), "child failed: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("setup complete"));
+        let state = root.join("reposuite");
+        let candidate = fs::read_to_string(state.join("service-task")).unwrap();
+        assert_eq!(fs::read_to_string(state.join("current-version")).unwrap(), VERSION);
+        assert!(state.join("versions").join(VERSION).join("bin/reposuite.exe").is_file());
+        let log = fs::read_to_string(log).unwrap();
+        let operations: Vec<_> = log.lines().filter(|line| line.starts_with('/')).collect();
+        assert_eq!(operations.len(), 3, "{log}");
+        assert!(operations[0].starts_with(&format!("/Create|/TN|{candidate}|/XML|")), "{log}");
+        assert_eq!(operations[1], format!("/Run|/TN|{candidate}"));
+        assert!(operations[2].starts_with(&format!("/Create|/F|/TN|{candidate}|/XML|")), "{log}");
+        assert!(log.contains("<Enabled>false</Enabled>"), "{log}");
+        assert!(log.contains("<Enabled>true</Enabled>"), "{log}");
+        assert_eq!(log.matches("<Arguments>supervise</Arguments>").count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 }
