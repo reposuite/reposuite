@@ -57,6 +57,18 @@ def elf_stub():
     return bytes(b)
 
 
+def pe_stub():
+    b = bytearray(256)
+    b[:2] = b"MZ"
+    b[60:64] = (64).to_bytes(4, "little")
+    b[64:68] = b"PE\0\0"
+    b[68:70] = (0x8664).to_bytes(2, "little")
+    b[84:86] = (112).to_bytes(2, "little")
+    b[86:88] = (2).to_bytes(2, "little")
+    b[88:90] = (0x20b).to_bytes(2, "little")
+    return bytes(b)
+
+
 def add_member(tf, name, data, mode=0o644, mtype=tarfile.REGTYPE, linkname=""):
     ti = tarfile.TarInfo(name)
     ti.type = mtype
@@ -85,7 +97,7 @@ def entry_pkg():
         "name": "reposuite", "version": VERSION,
         "repository": {"type": "git", "url": "https://github.com/reposuite/reposuite.git"},
         "bin": {"reposuite": "bin/reposuite.js"},
-        "optionalDependencies": {"@reposuite/linux-x64": VERSION},
+        "optionalDependencies": {"@reposuite/linux-x64": VERSION, "@reposuite/win32-x64": VERSION},
     }
 
 
@@ -113,7 +125,7 @@ DIST = ""
 
 
 def sandbox(root, *, manifest_over=None, sums_over=None, entry_over=None,
-            plat_over=None, pins_kw=None):
+            plat_over=None, win_over=None, pins_kw=None):
     """Create a runnable fixture checkout: git repo + scripts + release-artifacts."""
     root = Path(root)
     (root / "bin").mkdir(parents=True)
@@ -150,6 +162,16 @@ def sandbox(root, *, manifest_over=None, sums_over=None, entry_over=None,
         "package/bin/PINS.txt": (pins_text(built, **(pins_kw or {})), 0o644),
         "package/package.json": (json.dumps(plat_pkg()).encode(), 0o644),
     }
+    winpkg = dict(plat_pkg(), name="@reposuite/win32-x64", os=["win32"])
+    win_members = {
+        **{f"package/bin/{name}.exe": (pe_stub(), 0o755) for name in
+           ("reposuite", "reposuite-gateway", "reposuite-relay")},
+        "package/bin/PINS.txt": (pins_text(built, **(pins_kw or {})), 0o644),
+        "package/package.json": (json.dumps(winpkg).encode(), 0o644),
+    }
+    if win_over:
+        win_members.update(win_over)
+        win_members = {k: v for k, v in win_members.items() if v is not None}
     if entry_over:
         entry_members.update(entry_over)
     if plat_over:
@@ -159,9 +181,11 @@ def sandbox(root, *, manifest_over=None, sums_over=None, entry_over=None,
     art.mkdir()
     et = art / f"reposuite-{VERSION}.tgz"
     pt = art / f"reposuite-linux-x64-{VERSION}.tgz"
+    wt = art / f"reposuite-win32-x64-{VERSION}.tgz"
     make_tgz(et, entry_members)
     make_tgz(pt, plat_members)
-    sums = {t.name: hashlib.sha256(t.read_bytes()).hexdigest() for t in (et, pt)}
+    make_tgz(wt, win_members)
+    sums = {t.name: hashlib.sha256(t.read_bytes()).hexdigest() for t in (et, pt, wt)}
     if sums_over is not None:
         sums = sums_over
     (art / "SHA256SUMS").write_text("".join(f"{d}  {n}\n" for n, d in sums.items()))
@@ -193,7 +217,8 @@ if [ "$1" = view ]; then
 fi
 [ "$1" = stage ] || exit 2
 if [ "$2" = publish ]; then
-  [[ "$3" != *linux-x64* && "$NPM_SHIM_FAIL" = entry ]] && exit 1
+  [[ "$3" != *linux-x64* && "$3" != *win32-x64* && "$NPM_SHIM_FAIL" = entry ]] && exit 1
+  [[ "$3" = *win32-x64* && "$NPM_SHIM_FAIL" = windows ]] && exit 1
   exit 0
 fi
 [ "$2" = list ] || exit 2
@@ -242,7 +267,7 @@ def main():
     make_tgz(et, members)
     # sums now stale — fix only sums to isolate "missing member" as the failure
     sums = {t.name: hashlib.sha256(t.read_bytes()).hexdigest()
-            for t in (et, sub / "release-artifacts" / f"reposuite-linux-x64-{VERSION}.tgz")}
+            for t in (et, sub / "release-artifacts" / f"reposuite-linux-x64-{VERSION}.tgz", sub / "release-artifacts" / f"reposuite-win32-x64-{VERSION}.tgz")}
     (sub / "release-artifacts" / "SHA256SUMS").write_text(
         "".join(f"{d}  {n}\n" for n, d in sums.items()))
     r = run_verify(sub)
@@ -262,7 +287,20 @@ def main():
     shutil.copy2(t3 / "release-artifacts" / f"reposuite-{VERSION}.tgz",
                  t3 / "release-artifacts" / "stowaway.tgz")
     r = run_verify(t3)
-    chk_reject("verify: third tarball on disk rejected", r, "expected two tarballs")
+    chk_reject("verify: third tarball on disk rejected", r, "expected three tarballs")
+
+    pe_x86 = bytearray(pe_stub())
+    pe_x86[68:70] = (0x14c).to_bytes(2, "little")
+    for case, override, needle in (
+        ("missing-win", {"package/bin/reposuite-relay.exe": None}, "missing members"),
+        ("extra-win", {"package/bin/extra.exe": (pe_stub(), 0o755)}, "unexpected member"),
+        ("bad-win-arch", {"package/bin/reposuite.exe": (elf_stub(), 0o755)}, "PE"),
+        ("bad-win-machine", {"package/bin/reposuite-gateway.exe": (bytes(pe_x86), 0o755)}, "PE x64"),
+        ("bad-win-name", {"package/package.json": (json.dumps(plat_pkg()).encode(), 0o644)}, "name/version"),
+        ("bad-win-meta", {"package/package.json": (json.dumps(dict(plat_pkg(), name="@reposuite/win32-x64")).encode(), 0o644)}, "os/cpu"),
+        ("bad-win-pins", {"package/bin/PINS.txt": (b"gateway=wrong\n", 0o644)}, "PINS.txt"),
+    ):
+        chk_reject("verify: " + case, run_verify(sandbox(tmp / case, win_over=override)), needle)
 
     # missing manifest.built — must not compare absent==absent
     mb = sandbox(tmp / "nobuilt")
@@ -286,7 +324,8 @@ def main():
 
     badsums = sandbox(tmp / "badsums",
                       sums_over={f"reposuite-{VERSION}.tgz": "0" * 64,
-                                 f"reposuite-linux-x64-{VERSION}.tgz": "0" * 64})
+                                 f"reposuite-linux-x64-{VERSION}.tgz": "0" * 64,
+                                 f"reposuite-win32-x64-{VERSION}.tgz": "0" * 64})
     r = run_verify(badsums)
     chk_reject("verify: forged SHA256SUMS rejected", r, "sha256 mismatch")
 
@@ -359,9 +398,9 @@ def main():
     r, log = run_publish(pub, {"DRY_RUN": "1"})
     chk("publish dry-run rc=0", r.returncode == 0, r.stderr)
     lines = [l for l in log.splitlines() if l.startswith("npm stage publish")]
-    chk("publish: exactly 2 npm stage publish calls", len(lines) == 2, log)
-    if len(lines) == 2:
-        chk("publish: platform before entry", "linux-x64" in lines[0] and "linux-x64" not in lines[1])
+    chk("publish: exactly 3 npm stage publish calls", len(lines) == 3, log)
+    if len(lines) == 3:
+        chk("publish: platform before entry", "linux-x64" in lines[0] and "win32-x64" in lines[1] and "reposuite-" in lines[2])
         chk("publish: exact absolute tgz args",
             f'"{pub}/release-artifacts/reposuite-linux-x64-{VERSION}.tgz"' in lines[0] or
             f"{pub}/release-artifacts/reposuite-linux-x64-{VERSION}.tgz" in lines[0])
@@ -379,11 +418,11 @@ def main():
     chk("publish: prerelease+latest denied before npm", r.returncode != 0 and "npm stage publish" not in log)
 
     r, log = run_publish(sandbox(tmp / "pub-e404"), {})
-    chk("publish: E404 absence accepted, full publish", r.returncode == 0 and log.count("npm stage publish") == 2,
+    chk("publish: E404 absence accepted, full publish", r.returncode == 0 and log.count("npm stage publish") == 3,
         r.stderr + log)
-    chk("stage checks and owner handoff", log.count("npm stage list") == 2
+    chk("stage checks and owner handoff", log.count("npm stage list") == 3
         and "dist-tags.latest" not in log and "npm publish" not in log
-        and all(x in r.stdout for x in ("id-@reposuite/linux-x64", "id-reposuite",
+        and all(x in r.stdout for x in ("id-@reposuite/linux-x64", "id-@reposuite/win32-x64", "id-reposuite",
                                         "https://www.npmjs.com/staging")), log)
 
     r, log = run_publish(sandbox(tmp / "pub-invalid"), {"NPM_SHIM_STATUS": "failed"})
@@ -395,7 +434,7 @@ def main():
         r, log = run_publish(sandbox(tmp / "stable"), {"NPM_TAG": "latest",
                                                        "NPM_SHIM_STATUS": "validating"})
         chk("stable latest waits for staging", r.returncode == 0
-            and log.count("npm stage list") == 3 and log.count("--tag latest") == 2,
+            and log.count("npm stage list") == 4 and log.count("--tag latest") == 3,
             r.stderr + log)
 
     r, log = run_publish(sandbox(tmp / "pub-e500"), {"NPM_SHIM_VIEW": "e500"})
@@ -409,7 +448,11 @@ def main():
     r, log = run_publish(sandbox(tmp / "pub-partial"), {"NPM_SHIM_FAIL": "entry"})
     chk("publish: entry failure => partial staging", r.returncode != 0 and "Entry step failed" in r.stderr + r.stdout,
         r.stderr + r.stdout)
-    chk("publish: platform still attempted first", log.count("npm stage publish") == 2, log)
+    chk("publish: platform still attempted first", log.count("npm stage publish") == 3, log)
+
+    r, log = run_publish(sandbox(tmp / "pub-win-partial"), {"NPM_SHIM_FAIL": "windows"})
+    chk("publish: Windows failure stops entry after Linux", r.returncode != 0
+        and "Windows step failed" in r.stderr and log.count("npm stage publish") == 2, log)
 
     # ---------- importable npm identity (verify() result) ----------
     sys.path.insert(0, str(SCRIPTS))
@@ -433,8 +476,9 @@ def main():
         pt = idroot / "release-artifacts" / f"reposuite-linux-x64-{VERSION}.tgz"
         want = {"version": VERSION, "tarballs": [
             _ident_expect(et, "reposuite"),
-            _ident_expect(pt, "@reposuite/linux-x64")]}
-        chk("verify(): returns exact version + two ordered identities",
+            _ident_expect(pt, "@reposuite/linux-x64"),
+            _ident_expect(idroot / "release-artifacts" / f"reposuite-win32-x64-{VERSION}.tgz", "@reposuite/win32-x64")]}
+        chk("verify(): returns exact version + three ordered identities",
             res == want, json.dumps(res)[:200])
 
         badroot = sandbox(tmp / "ident-bad")
@@ -480,9 +524,14 @@ def main():
         "package/bin/reposuite-relay": (elf_stub(), 0o755),
         "package/bin/PINS.txt": (pins_b, 0o644),
         "package/package.json": (json.dumps(plat_pkg()).encode(), 0o644)})
+    wt_b = art_b / f"reposuite-win32-x64-{VERSION}.tgz"
+    make_tgz(wt_b, {
+        **{f"package/bin/{name}.exe": (pe_stub(), 0o755) for name in ("reposuite", "reposuite-gateway", "reposuite-relay")},
+        "package/bin/PINS.txt": (pins_b, 0o644),
+        "package/package.json": (json.dumps(dict(plat_pkg(), name="@reposuite/win32-x64", os=["win32"])).encode(), 0o644)})
     (art_b / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(t.read_bytes()).hexdigest()}  {t.name}\n"
-        for t in (et_b, pt_b)))
+        for t in (et_b, pt_b, wt_b)))
     assert git(root_a, "rev-parse", "HEAD") != git(root_b, "rev-parse", "HEAD")
     os.environ["GATEWAY_SHA"], os.environ["RELAY_SHA"] = GW, RY
     try:

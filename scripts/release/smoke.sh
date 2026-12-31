@@ -14,8 +14,12 @@ reposuite doctor
 drc=$?
 set -e
 case $drc in 0|1) ;; *) echo "smoke: doctor crashed (exit $drc)" >&2; exit 1;; esac
+case "$(node -p 'process.platform')" in
+  linux) suffix="" ;;
+  win32) suffix=".exe" ;;
+  *) echo "smoke: unsupported platform" >&2; exit 1 ;;
+esac
 for b in reposuite reposuite-gateway reposuite-relay; do
-  [ -x "$HOME/.local/lib/node_modules/@reposuite/linux-x64/bin/$b" ] || \
-  find "$HOME" -name "$b" -type f | grep -q . || { echo "smoke: $b missing" >&2; exit 1; }
+  find "$HOME" -name "$b$suffix" -type f | grep -q . || { echo "smoke: $b$suffix missing" >&2; exit 1; }
 done
 echo "smoke: CLI + native binaries installed and runnable in clean HOME"

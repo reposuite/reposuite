@@ -13,7 +13,8 @@ esac
 ART="$PWD/release-artifacts"
 ENTRY="$ART/reposuite-$V.tgz"
 PLAT="$ART/reposuite-linux-x64-$V.tgz"
-for t in "$ENTRY" "$PLAT"; do
+WIN="$ART/reposuite-win32-x64-$V.tgz"
+for t in "$ENTRY" "$PLAT" "$WIN"; do
   [ -f "$t" ] || { echo "publish: expected tarball missing: $t" >&2; exit 1; }
 done
 
@@ -47,6 +48,7 @@ PY
 
 registry_absent "reposuite@$V"
 registry_absent "@reposuite/linux-x64@$V"
+registry_absent "@reposuite/win32-x64@$V"
 
 DRY=()
 [ -z "${DRY_RUN:-}" ] || DRY=(--dry-run)
@@ -84,6 +86,10 @@ PY
 
 # The owner must also approve the platform first so the dependency resolves.
 stage_package @reposuite/linux-x64 "$PLAT"
+if ! stage_package @reposuite/win32-x64 "$WIN"; then
+  echo "Windows step failed after Linux step — check https://www.npmjs.com/staging before retrying" >&2
+  exit 1
+fi
 if ! stage_package reposuite "$ENTRY"; then
   echo "Entry step failed after platform step — check https://www.npmjs.com/staging before retrying" >&2
   exit 1

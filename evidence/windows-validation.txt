@@ -1,0 +1,19 @@
+Windows validation status: INCOMPLETE. No Windows VM address, username, or connection command was included in the execution context. No scp, Windows npm install, or Windows launcher execution was attempted; SSH reachability is not assessed here.
+
+A build and artifact inspection was performed in an isolated checkout at distribution base 400229e527320229a51a1bd6de6f093f9470be5d with the implementation changes applied but uncommitted. These are test artifacts, not release candidates from the final commit.
+
+Gateway pin: 309e68fc6fe1150f676fb7a3a1bd17e42403f061
+Relay pin: 817a1d090458ef0b72f931bac2e3c8ae854cf15c
+Commands (run from the isolated checkout):
+PATH="$HOME/.cargo/bin:/opt/go1.27/bin:$PATH" GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org,direct RUSTUP_TOOLCHAIN=1.93.1 GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/build.sh
+Exit 0; built Rust CLI, gateway and relay for Linux x64 and Windows x64.
+GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/package.sh
+Exit 0; produced three npm tarballs.
+GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/verify.sh
+Exit 0; output: verify: artifacts clean — 13 checks passed.
+SHA256:
+c8abb629e58ec1f77f314ca2764382642492f1658934b671eda5f1f0d396d19b  reposuite-0.4.0.tgz
+e3ae6d95967f7511843db8d345060548aa8cf5bff2db4c3c21ced6014361f3a4  reposuite-linux-x64-0.4.0.tgz
+8841f64a8c502513edf28b039de533a14e9b0155a67d1af3b8ab493f721155b4  reposuite-win32-x64-0.4.0.tgz
+
+The requested Windows VM test remains outstanding: copy the actual artifacts with scp, install both packages locally without publication, and execute the installed launcher with the version command. Capture commands, outputs, exit codes, and hashes from that run.

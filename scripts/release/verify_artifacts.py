@@ -9,17 +9,19 @@ Contract (fail-closed on any violation):
   * root package.json version == manifest.version
   * manifest.pins: distribution == git HEAD, gateway/relay == env
     GATEWAY_SHA/RELAY_SHA — all required lowercase 40-hex, none optional
-  * exactly two tarballs: reposuite-<v>.tgz + reposuite-linux-x64-<v>.tgz
-  * SHA256SUMS lists exactly those two names with the actual digests
+  * exactly three tarballs: entry, Linux x64, and Windows x64
+  * SHA256SUMS lists exactly those three names with the actual digests
   * entry archive member set EXACTLY {bin/reposuite.js, package.json,
     README.md, LICENSE.md, CHANGELOG.md} under package/
-  * platform archive member set EXACTLY {bin/reposuite,
+  * Linux archive member set EXACTLY {bin/reposuite,
     bin/reposuite-gateway, bin/reposuite-relay, bin/PINS.txt,
     package.json} under package/
+  * Windows archive has the same members, with .exe on each binary
   * no links/specials/traversal/extra members; every member regular
-  * platform binaries executable, no setuid/setgid, ELF64 LE x86_64
+  * Linux binaries executable, no setuid/setgid, ELF64 LE x86_64;
+    Windows binaries are PE32+ x64 executables
   * package.json names/versions exact; entry optionalDependencies pins
-    @reposuite/linux-x64 at the same version; both repository.url
+    both platform packages at the same version; all repository.url
     canonical; no install-time script hooks
   * PINS.txt strict key=value, no duplicates: distribution/gateway/relay
     match manifest, go_gateway == go1.27.4, go_relay == go1.27.1,
@@ -119,6 +121,20 @@ def elf_x86_64(name, data):
         fail(f"{name}: not an x86_64 ELF")
 
 
+def pe_x86_64(name, data):
+    if len(data) < 64 or data[:2] != b"MZ":
+        fail(f"{name}: not a PE payload")
+    offset = int.from_bytes(data[60:64], "little")
+    if offset < 64 or offset + 26 > len(data) or data[offset:offset + 4] != b"PE\0\0":
+        fail(f"{name}: invalid PE header")
+    optional_size = int.from_bytes(data[offset + 20:offset + 22], "little")
+    flags = int.from_bytes(data[offset + 22:offset + 24], "little")
+    if (int.from_bytes(data[offset + 4:offset + 6], "little") != 0x8664
+            or optional_size < 112 or offset + 24 + optional_size > len(data)
+            or not flags & 0x2 or int.from_bytes(data[offset + 24:offset + 26], "little") != 0x20b):
+        fail(f"{name}: not a PE x64 executable")
+
+
 def verify(root):
     """Run the full artifact gate; return the npm tarball identity doc
     on success, raise VerifyError on any violation."""
@@ -163,10 +179,12 @@ def verify(root):
     # ---- tarball set + SHA256SUMS ------------------------------------------
     entry_tgz = art / f"reposuite-{version}.tgz"
     plat_tgz = art / f"reposuite-linux-x64-{version}.tgz"
+    win_tgz = art / f"reposuite-win32-x64-{version}.tgz"
+    archives = (entry_tgz, plat_tgz, win_tgz)
     on_disk = {p.name for p in art.glob("*.tgz")}
-    if on_disk != {entry_tgz.name, plat_tgz.name}:
-        fail(f"release-artifacts/*.tgz {sorted(on_disk)} != expected two tarballs")
-    for t in (entry_tgz, plat_tgz):
+    if on_disk != {t.name for t in archives}:
+        fail(f"release-artifacts/*.tgz {sorted(on_disk)} != expected three tarballs")
+    for t in archives:
         if not t.is_file():
             fail(f"expected tarball missing: {t.name}")
     sums = {}
@@ -179,11 +197,11 @@ def verify(root):
         if name in sums:
             fail(f"SHA256SUMS duplicate name {name!r}")
         sums[name] = digest
-    if set(sums) != {entry_tgz.name, plat_tgz.name}:
+    if set(sums) != {t.name for t in archives}:
         fail(f"SHA256SUMS names {sorted(sums)} != expected tarballs")
     blob = {}
     sha256_of = {}
-    for t in (entry_tgz, plat_tgz):
+    for t in archives:
         data = t.read_bytes()
         blob[t.name] = data
         actual = hashlib.sha256(data).hexdigest()
@@ -210,6 +228,9 @@ def verify(root):
     if (epkg.get("optionalDependencies") or {}).get("@reposuite/linux-x64") != version:
         fail("entry optionalDependencies must pin @reposuite/linux-x64 at same version")
 
+    if (epkg.get("optionalDependencies") or {}).get("@reposuite/win32-x64") != version:
+        fail("entry optionalDependencies must pin @reposuite/win32-x64 at same version")
+
     # ---- platform archive ---------------------------------------------------
     plat = archive_members(
         plat_tgz.name, blob[plat_tgz.name],
@@ -226,7 +247,23 @@ def verify(root):
     if ppkg.get("name") != "@reposuite/linux-x64" or ppkg.get("version") != version:
         fail(f"platform package.json name/version wrong: {ppkg.get('name')!r}@{ppkg.get('version')!r}")
 
-    for pname, pj in (("entry", epkg), ("platform", ppkg)):
+    win = archive_members(win_tgz.name, blob[win_tgz.name], {
+        "package/bin/reposuite.exe", "package/bin/reposuite-gateway.exe",
+        "package/bin/reposuite-relay.exe", "package/bin/PINS.txt", "package/package.json",
+    })
+    wpkg = pkg_json(win, "package/package.json")
+    if wpkg.get("name") != "@reposuite/win32-x64" or wpkg.get("version") != version:
+        fail("Windows platform package.json name/version wrong")
+    if wpkg.get("os") != ["win32"] or wpkg.get("cpu") != ["x64"]:
+        fail("Windows platform package.json os/cpu wrong")
+    for name in ("reposuite.exe", "reposuite-gateway.exe", "reposuite-relay.exe"):
+        m, data = win[f"package/bin/{name}"]
+        if stat.S_IMODE(m.mode) & 0o6000:
+            fail(f"{name}: setuid/setgid bits set")
+        pe_x86_64(name, data)
+    ok("Windows binaries: PE x64")
+
+    for pname, pj in (("entry", epkg), ("platform", ppkg), ("Windows", wpkg)):
         if (pj.get("repository") or {}).get("url") != "https://github.com/reposuite/reposuite.git":
             fail(f"{pname} repository.url not canonical")
         hooks = set((pj.get("scripts") or {})) & {"install", "preinstall", "postinstall", "prepare"}
@@ -244,26 +281,27 @@ def verify(root):
     ok("platform binaries: executable ELF64 x86_64, no setuid/setgid")
 
     # ---- PINS.txt -----------------------------------------------------------
-    pins_kv = {}
-    for line in plat["package/bin/PINS.txt"][1].decode().splitlines():
-        if "=" not in line:
-            fail(f"PINS.txt non key=value line: {line!r}")
-        k, _, v = line.partition("=")
-        if k in pins_kv:
-            fail(f"PINS.txt duplicate key {k!r}")
-        pins_kv[k] = v
-    for k in ("distribution", "gateway", "relay"):
-        if pins_kv.get(k) != pins.get(k):
-            fail(f"PINS.txt {k} {pins_kv.get(k)!r} != manifest {pins.get(k)!r}")
-    if pins_kv.get("go_gateway") != "go1.27.4":
-        fail(f"PINS.txt go_gateway {pins_kv.get('go_gateway')!r} != go1.27.4")
-    if pins_kv.get("go_relay") != "go1.27.1":
-        fail(f"PINS.txt go_relay {pins_kv.get('go_relay')!r} != go1.27.1")
-    if not (pins_kv.get("rust") or "").startswith("rustc 1.93.1 "):
-        fail(f"PINS.txt rust {pins_kv.get('rust')!r} does not start 'rustc 1.93.1 '")
-    if pins_kv.get("built") != built:
-        fail("PINS.txt built != manifest.built")
-    ok("PINS.txt: pins/gateway-go1.27.4/relay-go1.27.1/rustc-1.93.1/built all match")
+    for platform in (plat, win):
+        pins_kv = {}
+        for line in platform["package/bin/PINS.txt"][1].decode().splitlines():
+            if "=" not in line:
+                fail(f"PINS.txt non key=value line: {line!r}")
+            k, _, v = line.partition("=")
+            if k in pins_kv:
+                fail(f"PINS.txt duplicate key {k!r}")
+            pins_kv[k] = v
+        for k in ("distribution", "gateway", "relay"):
+            if pins_kv.get(k) != pins.get(k):
+                fail(f"PINS.txt {k} {pins_kv.get(k)!r} != manifest {pins.get(k)!r}")
+        if pins_kv.get("go_gateway") != "go1.27.4":
+            fail(f"PINS.txt go_gateway {pins_kv.get('go_gateway')!r} != go1.27.4")
+        if pins_kv.get("go_relay") != "go1.27.1":
+            fail(f"PINS.txt go_relay {pins_kv.get('go_relay')!r} != go1.27.1")
+        if not (pins_kv.get("rust") or "").startswith("rustc 1.93.1 "):
+            fail(f"PINS.txt rust {pins_kv.get('rust')!r} does not start 'rustc 1.93.1 '")
+        if pins_kv.get("built") != built:
+            fail("PINS.txt built != manifest.built")
+        ok("PINS.txt: pins/gateway-go1.27.4/relay-go1.27.1/rustc-1.93.1/built all match")
 
     # ---- frozen launcher integrity ------------------------------------------
     frozen = (root / "bin" / "reposuite.js").read_bytes()
@@ -280,7 +318,8 @@ def verify(root):
 
     return {"version": version,
             "tarballs": [_ident(entry_tgz.name, epkg["name"]),
-                         _ident(plat_tgz.name, ppkg["name"])]}
+                         _ident(plat_tgz.name, ppkg["name"]),
+                         _ident(win_tgz.name, wpkg["name"])]}
 
 
 def main():
