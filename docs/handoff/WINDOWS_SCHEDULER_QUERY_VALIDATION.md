@@ -290,3 +290,101 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
 
 ```
+
+## Implementation run at ad2c0fb (2026-12-31)
+
+This run checked out clean revision `ad2c0fbf50d9793a2846a14cd642ad1d89bc0a03` on Linux host `devin-box` (`x86_64-unknown-linux-gnu`). The supplied context identifies no explicitly authorized non-production Windows host other than the owner PC. Neither required Windows command was run. Windows host authorization and environment, complete stdout and stderr and native exit codes for both commands, before and after scheduler inventories, the printed disposable task name, and an independent query establishing its absence remain unavailable. No Windows task was created in this run. Validation remains blocked until an explicitly authorized eligible Windows host is accessible.
+
+The portable Linux test below used worktree-local writable target and temporary directories. It exited 0; the complete combined stdout and stderr follow. This exercises the classifier and Unix termination handling; it does not establish Windows PowerShell or scheduler integration correctness. The toolchain was `rustc 1.101.0 (4fe83d837 2026-12-22)`, host `x86_64-unknown-linux-gnu`, LLVM 23.1.8, and `cargo 1.101.0 (6b5fa4792 2026-12-16)`. The checked-out `Cargo.lock` SHA-256 was `a583133ce601c039deb20beed18e671709fb4c3ac42a93f2d48a99114732809b`; the actual compiled dependency versions are listed in the output. No cause is inferred for discrepancies with other environments.
+
+```sh
+mkdir -p target/validation-tmp && set -o pipefail && PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target/validation-tmp" TEMP="$PWD/target/validation-tmp" TMP="$PWD/target/validation-tmp" cargo test scheduler_query -- --nocapture 2>&1 | tee target/validation-tmp/scheduler-query-output.txt
+```
+
+```text
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling stable_deref_trait v1.2.1
+   Compiling utf_types v1.0.0
+   Compiling writeable v0.6.4
+   Compiling litemap v0.8.3
+   Compiling icu_normalizer_data v2.4.0
+   Compiling version_check v0.9.5
+   Compiling icu_properties_data v2.4.0
+   Compiling zerocopy v0.8.66
+   Compiling cfg-if v1.0.5
+   Compiling find-msvc-tools v0.1.18
+   Compiling shlex v2.0.1
+   Compiling smallvec v1.16.7
+   Compiling once_cell v1.21.4
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling libc v0.2.191
+   Compiling cc v1.15.0
+   Compiling serde_core v1.0.229
+   Compiling utf8_iter v1.1.0
+   Compiling zmij v1.0.23
+   Compiling percent-encoding v2.3.2
+   Compiling serde_json v1.0.154
+   Compiling ahash v0.8.17
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling bitflags v2.13.2
+   Compiling itoa v1.0.18
+   Compiling form_urlencoded v1.2.3
+   Compiling memchr v2.8.3
+   Compiling fallible-iterator v0.3.0
+   Compiling syn v3.0.9
+   Compiling hostname v0.4.2
+   Compiling libsqlite3-sys v0.30.1
+   Compiling synstructure v0.14.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling hashbrown v0.14.5
+   Compiling zerotrie v0.2.5
+   Compiling zerovec v0.11.9
+   Compiling hashlink v0.9.1
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling rusqlite v0.32.1
+   Compiling reposuite v0.4.0 (/home/rseng/eng-contour/ws/worktrees/runs/prj_8de52e02e7c8d46de57250229beb0541/run-f267d20220dfa12db54047f4de18b3ee)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.52s
+     Running unittests src/main.rs (target/debug/build/reposuite/9d5095427780c8e5/out/reposuite-9d5095427780c8e5)
+
+running 2 tests
+test scheduler_query::tests::terminated_query_is_an_error ... ok
+test scheduler_query::tests::classifies_only_the_reserved_missing_status_as_absent ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+
+     Running tests/local_debug_cli.rs (target/debug/build/reposuite/2a74ac4ff40253a5/out/local_debug_cli-2a74ac4ff40253a5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests/pairing.rs (target/debug/build/reposuite/3b7520e316f27549/out/pairing-3b7520e316f27549)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+     Running tests/supervisor.rs (target/debug/build/reposuite/901ebcabcd496d31/out/supervisor-901ebcabcd496d31)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+```
