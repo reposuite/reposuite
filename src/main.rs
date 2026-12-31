@@ -16,6 +16,8 @@ mod windows;
 mod swap_windows;
 #[cfg(windows)]
 mod service_windows;
+#[cfg(any(windows, test))]
+mod scheduler_query;
 #[cfg(windows)]
 use windows::UnixStream;
 #[cfg(unix)]
@@ -775,7 +777,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 fn cmd_setup(p: &Paths, quiet: bool) {
     let exe = env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
     let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
-    if service_windows::exists() { die("service already installed; uninstall it before setting up again"); }
+    if service_windows::exists().unwrap_or_else(|e| die(&format!("cannot query scheduled task: {e}"))) { die("service already installed; uninstall it before setting up again"); }
     let vdir = p.versions.join(VERSION).join("bin");
     mkdir700(&vdir);
     for name in OWNED_BINS {
@@ -795,7 +797,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
     use std::cell::Cell;
     let previous = current_version(p);
-    let had_task = service_windows::exists();
+    let had_task = service_windows::exists().unwrap_or_else(|e| die(&format!("cannot query scheduled task: {e}")));
     let was_active = service_windows::active(p);
     let old = service_windows::current_name().unwrap_or_else(|e| die(&format!("cannot identify previous task: {e}")));
     if had_task && previous.as_ref().is_none_or(|v| !p.versions.join(v).join("bin/reposuite.exe").is_file()) {
@@ -1334,7 +1336,10 @@ fn cmd_doctor(p: &Paths) -> i32 {
     #[cfg(unix)]
     chk("systemd --user", systemd_ok());
     #[cfg(windows)]
-    chk("scheduled task installed", service_windows::exists());
+    match service_windows::exists() {
+        Ok(installed) => chk("scheduled task installed", installed),
+        Err(e) => { chk("scheduled task installed", false); println!("  info: scheduled task query failed: {e}"); }
+    }
     #[cfg(windows)]
     match service_windows::mode() {
         Ok(service_windows::Mode::Boot) => println!("  info: service mode: boot (unattended)"),

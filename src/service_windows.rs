@@ -172,7 +172,7 @@ pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
 }
 fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
     let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
-    if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed: {}{}", String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
+    if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed ({}): {} {}", output.status, String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
 }
 fn task_named(action: &str, name: &str) -> io::Result<()> {
     run(&[action.as_ref(), "/TN".as_ref(), name.as_ref()])
@@ -191,8 +191,33 @@ pub fn current_name() -> io::Result<String> {
         Err(e) => Err(e),
     }
 }
-fn task(action: &str) -> io::Result<()> { task_named(action, &current_name()?) }
-pub fn exists() -> bool { task("/Query").is_ok() }
+pub fn exists() -> io::Result<bool> {
+    let name = current_name()?;
+    super::scheduler_query::classify(Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+    try { $null = $folder.GetTask($env:REPOSUITE_TASK_QUERY) }
+    catch {
+        $e = $_.Exception
+        while ($null -ne $e) {
+            if ($e -is [System.Runtime.InteropServices.COMException] -and $e.HResult -eq -2147024894) { exit 3 }
+            $e = $e.InnerException
+        }
+        throw
+    }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.ToString())
+    exit 1
+}
+"#])
+        .env("REPOSUITE_TASK_QUERY", name)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output())
+}
 fn fresh_name() -> io::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
     Ok(format!("{} - {}-{now}", name()?, std::process::id()))
@@ -335,11 +360,11 @@ pub fn stop_named(name: &str, p: &Paths) -> io::Result<()> {
 }
 pub fn start(p: &Paths) -> io::Result<()> { start_named(&current_name()?, p) }
 pub fn stop(p: &Paths) -> io::Result<()> {
-    if !exists() { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
+    if !exists()? { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
     stop_named(&current_name()?, p)
 }
 pub fn delete(p: &Paths) -> io::Result<()> {
-    if !exists() { return Ok(()); }
+    if !exists()? { return Ok(()); }
     stop(p)?;
     remove_named(&current_name()?)?;
     match fs::remove_file(marker()) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
@@ -480,7 +505,7 @@ mod tests {
         let bin = PathBuf::from(env::var_os("REPOSUITE_SERVICE_TEST_BIN").expect("fixture bin required"));
         let exe = bin.join("reposuite.exe");
         let p = super::super::paths();
-        assert!(!exists() && !active(&p) && !p.root.join("current-version").exists(), "an installation already exists");
+        assert!(!exists().unwrap() && !active(&p) && !p.root.join("current-version").exists(), "an installation already exists");
         struct Cleanup<'a>(&'a Paths);
         impl Drop for Cleanup<'_> { fn drop(&mut self) { let _ = delete(self.0); } }
         let _cleanup = Cleanup(&p);
@@ -493,7 +518,7 @@ mod tests {
         };
         for n in super::super::OWNED_BINS { let _ = fs::remove_file(bin.join(format!("{n}.exe.pid"))); }
         install(&exe).unwrap();
-        assert!(exists());
+        assert!(exists().unwrap());
         println!("install: task exists");
         cli("start");
         let mut handles = Vec::new();
@@ -542,7 +567,7 @@ mod tests {
         assert!(!active(&p));
         cli("start");
         cli("uninstall");
-        assert!(!exists() && !active(&p));
+        assert!(!exists().unwrap() && !active(&p));
         println!("uninstall: task absent and supervisor stopped");
     }
 }
