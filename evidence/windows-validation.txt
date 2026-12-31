@@ -1,19 +1,66 @@
-Windows validation status: INCOMPLETE. No Windows VM address, username, or connection command was included in the execution context. No scp, Windows npm install, or Windows launcher execution was attempted; SSH reachability is not assessed here.
+Windows validation: PASS. No package was published.
 
-A build and artifact inspection was performed in an isolated checkout at distribution base 400229e527320229a51a1bd6de6f093f9470be5d with the implementation changes applied but uncommitted. These are test artifacts, not release candidates from the final commit.
+Committed source built: 205bf0566bab3a63cefb017ba32ba3c804090e47
+Gateway: 309e68fc6fe1150f676fb7a3a1bd17e42403f061
+Relay: 817a1d090458ef0b72f931bac2e3c8ae854cf15c
+Disposable root: /tmp/reposuite-release-e2FJaC
+The three clean sibling clones were checked out detached at the SHAs above.
 
-Gateway pin: 309e68fc6fe1150f676fb7a3a1bd17e42403f061
-Relay pin: 817a1d090458ef0b72f931bac2e3c8ae854cf15c
-Commands (run from the isolated checkout):
-PATH="$HOME/.cargo/bin:/opt/go1.27/bin:$PATH" GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org,direct RUSTUP_TOOLCHAIN=1.93.1 GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/build.sh
-Exit 0; built Rust CLI, gateway and relay for Linux x64 and Windows x64.
-GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/package.sh
-Exit 0; produced three npm tarballs.
-GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c bash scripts/release/verify.sh
-Exit 0; output: verify: artifacts clean — 13 checks passed.
-SHA256:
+Commands from the disposable reposuite checkout:
+export PATH="/home/rseng/.cargo/bin:/opt/go1.27/bin:$PATH" RUSTUP_TOOLCHAIN=1.93.1 GATEWAY_SHA=309e68fc6fe1150f676fb7a3a1bd17e42403f061 RELAY_SHA=817a1d090458ef0b72f931bac2e3c8ae854cf15c
+bash scripts/release/prepare.sh 0.4.0
+Result: exit 0, clean trees, pins and versions accepted.
+bash scripts/release/build.sh
+First attempt exited 1 before building: Go reported missing GOSUMDB for go1.27.1.
+export GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org,direct
+bash scripts/release/build.sh
+Result: exit 0, Linux musl and Windows GNU CLI and both platform services built.
+REPOSUITE_CLI="$PWD/packages/linux-x64/bin/reposuite" npm test
+Result: exit 0, launcher, packaging smoke, and lifecycle tests passed.
+bash scripts/release/package.sh
+bash scripts/release/verify.sh
+Result: both exit 0; verification passed 13 checks including distribution HEAD pin.
+bash scripts/release/smoke.sh "$PWD/release-artifacts/reposuite-0.4.0.tgz"
+Result: exit 0; version and help ran, native files found. Doctor ran and reported unavailable local services (exit 1, permitted by the smoke gate).
+sha256sum release-artifacts/reposuite-0.4.0.tgz release-artifacts/reposuite-win32-x64-0.4.0.tgz
+Local SHA256:
 c8abb629e58ec1f77f314ca2764382642492f1658934b671eda5f1f0d396d19b  reposuite-0.4.0.tgz
-e3ae6d95967f7511843db8d345060548aa8cf5bff2db4c3c21ced6014361f3a4  reposuite-linux-x64-0.4.0.tgz
-8841f64a8c502513edf28b039de533a14e9b0155a67d1af3b8ab493f721155b4  reposuite-win32-x64-0.4.0.tgz
+98f46ec8ece49e40043543b6b5be58f88d7ebc38cecd2eb45505686d2d3761a3  reposuite-win32-x64-0.4.0.tgz
 
-The requested Windows VM test remains outstanding: copy the actual artifacts with scp, install both packages locally without publication, and execute the installed launcher with the version command. Capture commands, outputs, exit codes, and hashes from that run.
+Windows transfer from release-artifacts (exit 0):
+scp -i /home/rseng/.ssh/winvm_ed25519 -P 2222 -o BatchMode=yes reposuite-0.4.0.tgz reposuite-win32-x64-0.4.0.tgz 'Administrator@127.0.0.1:C:/Users/Administrator/AppData/Local/Temp/reposuite-205bf05-17249/'
+The destination directory was created over SSH with PowerShell New-Item before transfer. Only the two tarballs were transferred.
+
+Windows commands were placed in local .ps1 files and sent as UTF-16LE encoded commands over SSH, using:
+encoded=$(iconv -f UTF-8 -t UTF-16LE /tmp/reposuite-win-hash-17249.ps1 | base64 -w0)
+ssh -i /home/rseng/.ssh/winvm_ed25519 -p 2222 -o BatchMode=yes Administrator@127.0.0.1 "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+Hash script:
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP 'reposuite-205bf05-17249'
+$expected = @{
+  'reposuite-0.4.0.tgz' = 'c8abb629e58ec1f77f314ca2764382642492f1658934b671eda5f1f0d396d19b'
+  'reposuite-win32-x64-0.4.0.tgz' = '98f46ec8ece49e40043543b6b5be58f88d7ebc38cecd2eb45505686d2d3761a3'
+}
+foreach ($name in @('reposuite-0.4.0.tgz', 'reposuite-win32-x64-0.4.0.tgz')) {
+  $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $dir $name)).Hash.ToLowerInvariant()
+  Write-Output "$hash  $name"
+  if ($hash -ne $expected[$name]) { throw "SHA256 mismatch: $name" }
+}
+Write-Output 'SHA256 equality confirmed'
+Result: exit 0; VM output independently matched both local hashes above and printed SHA256 equality confirmed, before installation.
+
+Install and launcher script, run with the same encoded SSH command after substituting /tmp/reposuite-win-install-17249.ps1:
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP 'reposuite-205bf05-17249'
+$prefix = Join-Path $dir 'npm-prefix'
+$entry = Join-Path $dir 'reposuite-0.4.0.tgz'
+$platform = Join-Path $dir 'reposuite-win32-x64-0.4.0.tgz'
+& npm.cmd install -g --prefix $prefix $entry $platform
+$installExit = $LASTEXITCODE
+Write-Output "npm install exit: $installExit"
+if ($installExit -ne 0) { exit $installExit }
+& (Join-Path $prefix 'reposuite.cmd') version
+$launcherExit = $LASTEXITCODE
+Write-Output "launcher exit: $launcherExit"
+exit $launcherExit
+Output: added 2 packages in 16s; npm install exit: 0; launcher version: 0.4.0; launcher exit: 0. SSH exit 0.
