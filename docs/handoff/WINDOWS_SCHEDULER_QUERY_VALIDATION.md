@@ -56,3 +56,15 @@ No authorized Windows host was available in this run. Neither Windows command wa
 ## Continuation status (2026-12-31)
 
 This continuation ran on Linux with no identified authorized non-production Windows host. Neither Windows command was executed; the before/after scheduler inventory and independent cleanup verification remain incomplete. No task was created on a Windows scheduler. The live test now reports its task name and cleanup guard errors to make that verification possible; these changes have not been validated on Windows.
+
+## Implementation run status (2026-12-31)
+
+This run checked out `d5a0150a7061c6fad19fa03b61d39387b5fd78ab` on Linux. No authorized non-production Windows host was identified, so neither `scheduler_query_runs_powershell_and_classifies_failures_by_scope` nor `scheduler_query_live_missing_and_existing_task` was run. The before/after scheduler inventories and independent verification of the disposable task's absence are also blocked. No Windows task was created by this run. The host authorization, Windows command output and exit codes, inventories, and cleanup evidence are still required as described above.
+
+The Linux classifier was rerun at that revision with writable target and temporary directories:
+
+```sh
+PATH="/home/rseng/.cargo/bin:$PATH" CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target/validation-tmp" TEMP="$PWD/target/validation-tmp" TMP="$PWD/target/validation-tmp" cargo test classifies_only_the_reserved_missing_status_as_absent -- --nocapture
+```
+
+It exited 0: the classifier test passed, with no failures; the other test binaries had no matching tests. This does not establish Windows behavior.
