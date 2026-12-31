@@ -2028,9 +2028,9 @@ mod windows_setup_dispatch_test {
         let state = root.join("reposuite");
         let candidate = fs::read_to_string(state.join("service-task")).unwrap();
         assert_eq!(fs::read_to_string(state.join("current-version")).unwrap(), VERSION);
-        assert!(state.join("versions").join(VERSION).join("bin/reposuite.exe").is_file());
+        let executable = state.join("versions").join(VERSION).join("bin").join("reposuite.exe");
+        assert!(executable.is_file());
         let log = fs::read_to_string(log).unwrap();
-        let executable = state.join("versions").join(VERSION).join("bin/reposuite.exe");
         scheduler_log_test::check(&log, &candidate, executable.to_str().unwrap())
             .unwrap_or_else(|error| panic!("{error}: {log}"));
         fs::remove_dir_all(root).unwrap();
