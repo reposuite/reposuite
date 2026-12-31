@@ -131,7 +131,8 @@ def pe_x86_64(name, data):
     flags = int.from_bytes(data[offset + 22:offset + 24], "little")
     if (int.from_bytes(data[offset + 4:offset + 6], "little") != 0x8664
             or optional_size < 112 or offset + 24 + optional_size > len(data)
-            or not flags & 0x2 or int.from_bytes(data[offset + 24:offset + 26], "little") != 0x20b):
+            or not flags & 0x2 or flags & 0x2000
+            or int.from_bytes(data[offset + 24:offset + 26], "little") != 0x20b):
         fail(f"{name}: not a PE x64 executable")
 
 

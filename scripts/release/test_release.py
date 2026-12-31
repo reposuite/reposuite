@@ -291,7 +291,10 @@ def main():
 
     pe_x86 = bytearray(pe_stub())
     pe_x86[68:70] = (0x14c).to_bytes(2, "little")
+    pe_dll = bytearray(pe_stub())
+    pe_dll[86:88] = (0x2002).to_bytes(2, "little")
     for case, override, needle in (
+        ("bad-win-dll", {"package/bin/reposuite.exe": (bytes(pe_dll), 0o755)}, "PE x64"),
         ("missing-win", {"package/bin/reposuite-relay.exe": None}, "missing members"),
         ("extra-win", {"package/bin/extra.exe": (pe_stub(), 0o755)}, "unexpected member"),
         ("bad-win-arch", {"package/bin/reposuite.exe": (elf_stub(), 0o755)}, "PE"),
