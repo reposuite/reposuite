@@ -424,10 +424,19 @@ public class TestScheduler {
     #[ignore]
     fn scheduler_query_live_missing_and_existing_task() {
         let task = fresh_name().unwrap();
+        println!("Disposable scheduler task: {task}");
         assert!(!query_task(&task, SCHEDULER_FACTORY).unwrap());
         register(&task, &env::current_exe().unwrap(), "version", Mode::Logon, false, false).unwrap();
         struct Cleanup(Option<String>);
-        impl Drop for Cleanup { fn drop(&mut self) { if let Some(task) = &self.0 { let _ = remove_named(task); } } }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(task) = &self.0 {
+                    if let Err(error) = remove_named(task) {
+                        eprintln!("Failed to clean up scheduler task {task}: {error}");
+                    }
+                }
+            }
+        }
         let mut cleanup = Cleanup(Some(task.clone()));
         assert!(query_task(&task, SCHEDULER_FACTORY).unwrap());
         remove_named(&task).unwrap();
