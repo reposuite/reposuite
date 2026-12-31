@@ -191,20 +191,19 @@ pub fn current_name() -> io::Result<String> {
         Err(e) => Err(e),
     }
 }
-pub fn exists() -> io::Result<bool> {
-    let name = current_name()?;
-    super::scheduler_query::classify(Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+// The factory is separate so the same query script can exercise controlled failures in tests.
+const SCHEDULER_FACTORY: &str = "function New-SchedulerService { New-Object -ComObject 'Schedule.Service' }";
+const SCHEDULER_QUERY: &str = r#"
 $ErrorActionPreference = 'Stop'
 try {
-    $service = New-Object -ComObject 'Schedule.Service'
+    $service = New-SchedulerService
     $service.Connect()
     $folder = $service.GetFolder('\')
     try { $null = $folder.GetTask($env:REPOSUITE_TASK_QUERY) }
     catch {
         $e = $_.Exception
         while ($null -ne $e) {
-            if ($e -is [System.Runtime.InteropServices.COMException] -and $e.HResult -eq -2147024894) { exit 3 }
+            if ($e.HResult -eq -2147024894) { exit 3 }
             $e = $e.InnerException
         }
         throw
@@ -214,9 +213,16 @@ try {
     [Console]::Error.WriteLine($_.Exception.ToString())
     exit 1
 }
-"#])
+"#;
+fn query_task(name: &str, factory: &str) -> io::Result<bool> {
+    let script = format!("{factory}\n{SCHEDULER_QUERY}");
+    super::scheduler_query::classify(Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("REPOSUITE_TASK_QUERY", name)
         .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output())
+}
+pub fn exists() -> io::Result<bool> {
+    query_task(&current_name()?, SCHEDULER_FACTORY)
 }
 fn fresh_name() -> io::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
@@ -373,6 +379,62 @@ pub fn delete(p: &Paths) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The injected object exercises the production PowerShell query and Rust classifier.
+    // .NET method invocation also introduces the wrappers seen around COM failures.
+    const FAKE_SCHEDULER: &str = r#"
+function New-SchedulerService {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public class TestScheduler {
+    private readonly string scenario;
+    public TestScheduler(string scenario) { this.scenario = scenario; }
+    public void Connect() {
+        if (scenario == "connect-missing") throw new FileNotFoundException("connect-missing");
+    }
+    public TestScheduler GetFolder(string path) {
+        if (scenario == "folder-missing") throw new FileNotFoundException("folder-missing");
+        return this;
+    }
+    public object GetTask(string name) {
+        if (scenario == "missing") throw new FileNotFoundException("task-missing");
+        if (scenario == "wrapped-missing") throw new Exception("wrapper", new FileNotFoundException("task-missing"));
+        if (scenario == "denied") throw new UnauthorizedAccessException("task-denied");
+        return new object();
+    }
+}
+'@
+    return [TestScheduler]::new($env:REPOSUITE_TASK_QUERY)
+}
+"#;
+
+    #[test]
+    fn scheduler_query_runs_powershell_and_classifies_failures_by_scope() {
+        assert!(query_task("present", FAKE_SCHEDULER).unwrap());
+        assert!(!query_task("missing", FAKE_SCHEDULER).unwrap());
+        assert!(!query_task("wrapped-missing", FAKE_SCHEDULER).unwrap());
+        for (scenario, message) in [("denied", "task-denied"), ("connect-missing", "connect-missing"), ("folder-missing", "folder-missing")] {
+            let error = query_task(scenario, FAKE_SCHEDULER).unwrap_err();
+            assert!(error.to_string().contains(message), "{scenario}: {error}");
+        }
+    }
+
+    // Explicit opt-in: creates a uniquely named task in the real scheduler.
+    #[test]
+    #[ignore]
+    fn scheduler_query_live_missing_and_existing_task() {
+        let task = fresh_name().unwrap();
+        assert!(!query_task(&task, SCHEDULER_FACTORY).unwrap());
+        register(&task, &env::current_exe().unwrap(), "version", Mode::Logon, false, false).unwrap();
+        struct Cleanup(Option<String>);
+        impl Drop for Cleanup { fn drop(&mut self) { if let Some(task) = &self.0 { let _ = remove_named(task); } } }
+        let mut cleanup = Cleanup(Some(task.clone()));
+        assert!(query_task(&task, SCHEDULER_FACTORY).unwrap());
+        remove_named(&task).unwrap();
+        cleanup.0 = None;
+        assert!(!query_task(&task, SCHEDULER_FACTORY).unwrap());
+    }
+
     #[test]
     fn xml_escapes_values_and_sets_required_options() {
         let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b", "supervise", Mode::Boot, true).unwrap();
