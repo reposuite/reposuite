@@ -25,8 +25,9 @@ Leave sign-in and approval to the owner.
 
 ### 1. On the machine running the Gateway
 
-Use Linux x64 with Node.js 18 or later, npm and a working user systemd
-session. Run the following as the intended OS user.
+Use Linux x64 or Windows x64 with Node.js 18 or later and npm. Linux also
+requires a working user systemd session. Run the following as the intended
+OS user.
 
 ```bash
 npm install -g reposuite
@@ -37,9 +38,10 @@ reposuite status
 If `paired: yes` appears, keep the current binding. If you want to pair
 later, stop here and run `reposuite pair` when the owner is ready.
 
-After successful interactive setup, an unpaired Gateway offers browser pairing.
+On Linux, after successful interactive setup, an unpaired Gateway offers browser pairing.
 Press **Enter** or **Y** to start now, or **N** to defer. Redirected input or
-output and `reposuite setup --quiet` skip the prompt. To pair later, run
+output and `reposuite setup --quiet` skip the prompt. On Windows, or to pair
+later, run
 
 ```bash
 reposuite pair
@@ -102,7 +104,7 @@ reposuite rollback                # re-activate the previous runtime version
 
 ## Services
 
-The CLI manages one `systemd --user` unit, `reposuited.service`. Its staged
+On Linux, the CLI manages one `systemd --user` unit, `reposuited.service`. Its staged
 `reposuite supervise` process starts Gateway and Relay and retries each independently.
 On upgrade, `reposuite setup` disables, stops and removes the old individual units.
 
@@ -117,9 +119,15 @@ Enable user lingering for boot persistence
 `~/.local/share/reposuite*` and `~/.reposuite` — preserved across
 upgrades and `uninstall` unless `purge-state` is run explicitly.
 
+On Windows, the CLI uses a per-user scheduled task to run the supervisor.
+It selects a boot trigger when an S4U task can run, and otherwise uses a
+logon trigger. State lives under `%LOCALAPPDATA%\reposuite`. Windows setup
+requires that the service is not already installed; use `reposuite update apply`
+to activate an updated runtime.
+
 ## Platforms
 
-Linux x64 (Ubuntu 22.04+) — first supported platform.
+Linux x64 (Ubuntu 22.04+) and Windows x64.
 
 ## Links
 
@@ -135,7 +143,8 @@ CLI + packaging: MIT. Native platform binaries: proprietary (see LICENSE.md).
 
 The canonical `reposuite` CLI is the **Rust binary** (`src/main.rs`),
 shipped in the platform package. The npm entry point
-(`bin/reposuite.js`) is a minimal launcher: it resolves the native binary
+installs a platform-matched optional dependency (`@reposuite/linux-x64` or
+`@reposuite/win32-x64`). Its launcher (`bin/reposuite.js`) resolves the native binary
 and forwards argv, stdio, signals and exit status — it implements no
 product logic. There is exactly one `reposuite` command implementation.
 

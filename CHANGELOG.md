@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Distribute the native CLI and services for Windows x64 through npm, alongside Linux x64. The launcher selects the matching platform package.
+- On Windows, activate the supervisor through Task Scheduler, using a boot trigger when available or a logon trigger otherwise.
+- Harden Windows scheduler error handling and release artifact verification.
+
 ## 0.3.0
 
 - Install the native Linux x64 CLI and services through npm. Run `reposuite setup` to configure user services without sudo.
