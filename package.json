@@ -1,6 +1,6 @@
 {
   "name": "reposuite",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "RepoSuite \u2014 a cloud-managed AI development platform connecting your computers, projects, and AI agents into one workspace.",
   "license": "SEE LICENSE IN LICENSE.md",
   "homepage": "https://reposuite.com",
@@ -38,8 +38,8 @@
     "CHANGELOG.md"
   ],
   "optionalDependencies": {
-    "@reposuite/linux-x64": "0.4.0",
-    "@reposuite/win32-x64": "0.4.0"
+    "@reposuite/linux-x64": "0.5.0",
+    "@reposuite/win32-x64": "0.5.0"
   },
   "scripts": {
     "test": "node scripts/test-launcher.js && node scripts/smoke-install.js && node scripts/test-lifecycle.js"
