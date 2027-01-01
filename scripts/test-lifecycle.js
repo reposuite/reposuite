@@ -41,7 +41,10 @@ function setupEnv(t, version) {
   const data = path.join(home, '.local', 'share');
   const conf = path.join(home, '.config');
   const run = path.join(home, 'run');
-  for (const d of [home, data, conf, run, path.join(conf, 'systemd', 'user')]) fs.mkdirSync(d, { recursive: true });
+  for (const d of [home, path.join(home, '.local'), data, conf, run, path.join(conf, 'systemd'), path.join(conf, 'systemd', 'user')]) {
+    fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    fs.chmodSync(d, 0o700);
+  }
   // fake systemctl shim
   const bin = path.join(t, 'shim'); fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, 'systemctl'), `#!/bin/sh
@@ -116,6 +119,7 @@ function startHealthServer(socket) {
     let probes = 0;
     http.createServer((q,r)=>{
       if(q.method==='POST' && q.url==='/v1/cloud/pair-begin'){
+        require('fs').appendFileSync(process.argv[1]+'.calls','P');
         r.writeHead(403);return r.end(JSON.stringify({error:{message:'fixture pair reached'}}));
       }
       if(q.method!=='GET'||q.url!=='/v1/cloud/status'){r.writeHead(404);return r.end();}
@@ -282,9 +286,11 @@ esac
     const quiet = tty('y\n', '--quiet');
     chk('quiet TTY skips pairing', quiet.status === 0 && !quiet.stdout.includes(prompt));
     for (const input of ['Y\n', '\n']) {
+      const before = fs.readFileSync(socket + '.calls', 'utf8').split('P').length;
       const yes = tty(input);
+      const after = fs.readFileSync(socket + '.calls', 'utf8').split('P').length;
       chk('TTY ' + (input.trim() || 'default') + ' enters pair flow', yes.status === 1 &&
-        yes.stdout.includes(prompt) && yes.stdout.includes('fixture pair reached'));
+        yes.stdout.includes(prompt) && yes.stdout.includes('gateway HTTP 403: pairing request failed') && after === before + 1);
     }
     fs.writeFileSync(path.join(env.HOME, '.damage-once'), 'damaged', {mode: 0o600});
     const failed = run(t, {...env, REPOSUITE_FAULT_INJECT:'start'}, ['setup']);

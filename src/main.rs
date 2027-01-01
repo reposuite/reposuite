@@ -16,6 +16,8 @@ mod windows;
 mod swap_windows;
 #[cfg(windows)]
 mod service_windows;
+#[cfg(any(windows, test))]
+mod scheduler_query;
 #[cfg(windows)]
 use windows::UnixStream;
 #[cfg(unix)]
@@ -531,6 +533,8 @@ fn restore(p: &Paths, s: &Snapshot) -> bool {
 }
 // Require a responding local API even before pairing or cloud connectivity.
 fn health_wait(p: &Paths, inject: bool) -> bool {
+    #[cfg(all(test, windows))]
+    if service_windows::mock_scheduler() { return true; }
     if inject && env::var("REPOSUITE_FAULT_INJECT").as_deref() == Ok("health") { return false; }
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let last = loop {
@@ -775,7 +779,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 fn cmd_setup(p: &Paths, quiet: bool) {
     let exe = env::current_exe().unwrap_or_else(|e| die(&e.to_string()));
     let bin = pkg_bin_dir().unwrap_or_else(|| die("native binaries not found — is the platform package installed?"));
-    if service_windows::exists() { die("service already installed; uninstall it before setting up again"); }
+    if service_windows::exists().unwrap_or_else(|e| die(&format!("cannot query scheduled task: {e}"))) { die("service already installed; uninstall it before setting up again"); }
     let vdir = p.versions.join(VERSION).join("bin");
     mkdir700(&vdir);
     for name in OWNED_BINS {
@@ -795,7 +799,7 @@ fn cmd_setup(p: &Paths, quiet: bool) {
 fn apply_windows_runtime(p: &Paths, version: &str, bin: &Path, rollback: bool) {
     use std::cell::Cell;
     let previous = current_version(p);
-    let had_task = service_windows::exists();
+    let had_task = service_windows::exists().unwrap_or_else(|e| die(&format!("cannot query scheduled task: {e}")));
     let was_active = service_windows::active(p);
     let old = service_windows::current_name().unwrap_or_else(|e| die(&format!("cannot identify previous task: {e}")));
     if had_task && previous.as_ref().is_none_or(|v| !p.versions.join(v).join("bin/reposuite.exe").is_file()) {
@@ -1334,7 +1338,10 @@ fn cmd_doctor(p: &Paths) -> i32 {
     #[cfg(unix)]
     chk("systemd --user", systemd_ok());
     #[cfg(windows)]
-    chk("scheduled task installed", service_windows::exists());
+    match service_windows::exists() {
+        Ok(installed) => chk("scheduled task installed", installed),
+        Err(e) => { chk("scheduled task installed", false); println!("  info: scheduled task query failed: {e}"); }
+    }
     #[cfg(windows)]
     match service_windows::mode() {
         Ok(service_windows::Mode::Boot) => println!("  info: service mode: boot (unattended)"),
@@ -1683,6 +1690,8 @@ fn cmd_debug(p: &Paths, args: &[&str]) -> i32 {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(all(test, windows))]
+    let args = if env::var_os("REPOSUITE_TEST_SETUP_CHILD").is_some() { vec!["setup".into()] } else { args };
     let p = paths();
     let sub: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let _lock = match sub.as_slice() {
@@ -1926,5 +1935,104 @@ mod debug_tests {
         let j = render_debug(&v, true);
         let back: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(back["action"], "paths");
+    }
+}
+
+#[cfg(test)]
+mod scheduler_log_test {
+    fn element<'a>(document: &'a str, tag: &str) -> Result<&'a str, String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let (_, rest) = document.split_once(&open).ok_or_else(|| format!("missing {open}"))?;
+        let (value, after) = rest.split_once(&close).ok_or_else(|| format!("missing {close}"))?;
+        if after.contains(&open) { return Err(format!("duplicate {open}")); }
+        Ok(value)
+    }
+
+    pub(super) fn check(log: &str, candidate: &str, executable: &str) -> Result<(), String> {
+        let mut operations: Vec<(&str, String)> = Vec::new();
+        for line in log.lines() {
+            if line.starts_with('/') {
+                operations.push((line, String::new()));
+            } else if let Some((_, document)) = operations.last_mut() {
+                document.push_str(line);
+                document.push('\n');
+            } else {
+                return Err("text before first operation".into());
+            }
+        }
+        if operations.len() != 3
+            || !operations[0].0.starts_with(&format!("/Create|/TN|{candidate}|/XML|"))
+            || operations[1].0 != format!("/Run|/TN|{candidate}")
+            || !operations[2].0.starts_with(&format!("/Create|/F|/TN|{candidate}|/XML|"))
+            || !operations[1].1.is_empty()
+        {
+            return Err("unexpected scheduler operations".into());
+        }
+        let escaped = executable.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
+        for (index, enabled) in [(0, "false"), (2, "true")] {
+            let document = operations[index].1.strip_prefix("XML:").ok_or("missing XML document")?;
+            let trigger = element(document, "LogonTrigger")?;
+            if element(trigger, "Enabled")? != enabled { return Err(format!("wrong trigger state for operation {index}")); }
+            if element(document, "Command")? != escaped { return Err(format!("wrong command for operation {index}")); }
+            if element(document, "Arguments")? != "supervise" { return Err(format!("wrong arguments for operation {index}")); }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_each_registration_independently() {
+        let document = |enabled: &str| format!("XML:<?xml version=\"1.0\"?>\n<Task><Triggers><LogonTrigger><Enabled>{enabled}</Enabled><UserId>user</UserId></LogonTrigger></Triggers><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>C:\\state &amp; data\\reposuite.exe</Command><Arguments>supervise</Arguments></Exec></Actions></Task>\n");
+        let first = document("false");
+        let second = document("true");
+        let log = |a: &str, b: &str| format!("/Create|/TN|candidate|/XML|one\n{a}/Run|/TN|candidate\n/Create|/F|/TN|candidate|/XML|two\n{b}");
+        let validate = |a: &str, b: &str| check(&log(a, b), "candidate", "C:\\state & data\\reposuite.exe");
+        assert!(validate(&first, &second).is_ok());
+        assert!(validate(&second, &first).is_err());
+        for bad in [first.replace("reposuite.exe", "other.exe"), first.replace("supervise", "other")] {
+            assert!(validate(&bad, &second).is_err());
+        }
+        for bad in [second.replace("reposuite.exe", "other.exe"), second.replace("supervise", "other")] {
+            assert!(validate(&first, &bad).is_err());
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_setup_dispatch_test {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn setup_activates_through_scheduler() {
+        if env::var_os("REPOSUITE_TEST_SETUP_CHILD").is_some() {
+            main();
+            return;
+        }
+        let root = env::temp_dir().join(format!("reposuite-setup-dispatch-&-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in OWNED_BINS { fs::write(bin.join(format!("{name}.exe")), b"fixture").unwrap(); }
+        let log = root.join("scheduler.log");
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "windows_setup_dispatch_test::setup_activates_through_scheduler", "--nocapture"])
+            .env("REPOSUITE_TEST_SETUP_CHILD", "1")
+            .env("REPOSUITE_TEST_SCHEDULER_LOG", &log)
+            .env("LOCALAPPDATA", &root)
+            .env("REPOSUITE_BIN", &bin)
+            .env_remove("REPOSUITE_FAULT_INJECT")
+            .output().unwrap();
+        assert!(output.status.success(), "child failed: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("setup complete"));
+        let state = root.join("reposuite");
+        let candidate = fs::read_to_string(state.join("service-task")).unwrap();
+        assert_eq!(fs::read_to_string(state.join("current-version")).unwrap(), VERSION);
+        let executable = state.join("versions").join(VERSION).join("bin").join("reposuite.exe");
+        assert!(executable.is_file());
+        let log = fs::read_to_string(log).unwrap();
+        scheduler_log_test::check(&log, &candidate, executable.to_str().unwrap())
+            .unwrap_or_else(|error| panic!("{error}: {log}"));
+        fs::remove_dir_all(root).unwrap();
     }
 }

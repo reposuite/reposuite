@@ -11,6 +11,7 @@ OUT=release-artifacts
 mkdir -p "$OUT"
 npm pack --pack-destination "$OUT" >/dev/null
 (cd packages/linux-x64 && npm pack --pack-destination "../../$OUT" >/dev/null)
+(cd packages/win32-x64 && npm pack --pack-destination "../../$OUT" >/dev/null)
 (cd "$OUT" && sha256sum *.tgz > SHA256SUMS && cat > manifest.json <<EOF2
 {
   "version": "$V",

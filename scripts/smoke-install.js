@@ -13,7 +13,7 @@ const pkg = require('../package.json');
 chk('name=reposuite', () => pkg.name === 'reposuite');
 chk('bin wired', () => pkg.bin && pkg.bin.reposuite === 'bin/reposuite.js');
 chk('engines node>=18', () => (pkg.engines && pkg.engines.node) === '>=18');
-chk('platform package declared', () => pkg.optionalDependencies && pkg.optionalDependencies['@reposuite/linux-x64']);
+chk('platform package declared', () => pkg.optionalDependencies && ['linux-x64', 'win32-x64'].every(p => pkg.optionalDependencies[`@reposuite/${p}`] === pkg.version));
 chk('node wrapper is launcher-only', () => {
   const w = require('fs').readFileSync(require('path').join(__dirname, '..', 'bin', 'reposuite.js'), 'utf8');
   return /spawn\(bin, process\.argv\.slice\(2\)/.test(w) && !/systemctl/.test(w) && w.length < 2000;

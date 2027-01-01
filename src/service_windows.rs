@@ -170,9 +170,23 @@ pub fn configure_gateway(command: &mut Command, p: &Paths) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn mock_scheduler() -> bool { env::var_os("REPOSUITE_TEST_SCHEDULER_LOG").is_some() }
 fn run(args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(log) = env::var_os("REPOSUITE_TEST_SCHEDULER_LOG") {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(log)?;
+        let args: Vec<_> = args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        writeln!(file, "{}", args.join("|"))?;
+        if let Some(i) = args.iter().position(|s| s == "/XML") {
+            let bytes = fs::read(&args[i + 1])?;
+            let text = String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
+            writeln!(file, "XML:{text}")?;
+        }
+        return Ok(());
+    }
     let output = Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output()?;
-    if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed: {}{}", String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
+    if output.status.success() { Ok(()) } else { Err(io::Error::other(format!("schtasks failed ({}): {} {}", output.status, String::from_utf8_lossy(&output.stdout).trim(), String::from_utf8_lossy(&output.stderr).trim()))) }
 }
 fn task_named(action: &str, name: &str) -> io::Result<()> {
     run(&[action.as_ref(), "/TN".as_ref(), name.as_ref()])
@@ -191,8 +205,41 @@ pub fn current_name() -> io::Result<String> {
         Err(e) => Err(e),
     }
 }
-fn task(action: &str) -> io::Result<()> { task_named(action, &current_name()?) }
-pub fn exists() -> bool { task("/Query").is_ok() }
+// The factory is separate so the same query script can exercise controlled failures in tests.
+const SCHEDULER_FACTORY: &str = "function New-SchedulerService { New-Object -ComObject 'Schedule.Service' }";
+const SCHEDULER_QUERY: &str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $service = New-SchedulerService
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+    try { $null = $folder.GetTask($env:REPOSUITE_TASK_QUERY) }
+    catch {
+        $e = $_.Exception
+        while ($null -ne $e) {
+            if ($e.HResult -eq -2147024894) { exit 3 }
+            $e = $e.InnerException
+        }
+        throw
+    }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.ToString())
+    exit 1
+}
+"#;
+fn query_task(name: &str, factory: &str) -> io::Result<bool> {
+    let script = format!("{factory}\n{SCHEDULER_QUERY}");
+    super::scheduler_query::classify(Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("REPOSUITE_TASK_QUERY", name)
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output())
+}
+pub fn exists() -> io::Result<bool> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(false); }
+    query_task(&current_name()?, SCHEDULER_FACTORY)
+}
 fn fresh_name() -> io::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
     Ok(format!("{} - {}-{now}", name()?, std::process::id()))
@@ -220,6 +267,8 @@ fn admin_token() -> io::Result<bool> {
 // The effective token and an actual S4U logon exercise inherited rights, deny
 // rights and local policy. A successful registration by itself does not.
 fn boot_capable() -> io::Result<bool> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(false); }
     if !admin_token()? { return Ok(false); }
     let probe = fresh_name()?;
     let exe = env::current_exe()?;
@@ -321,6 +370,8 @@ pub fn active(p: &Paths) -> bool {
     windows::lock_file(&file, true).is_err()
 }
 fn wait(p: &Paths, want: bool) -> io::Result<()> {
+    #[cfg(test)]
+    if mock_scheduler() { return Ok(()); }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if active(p) == want { return Ok(()); }
@@ -335,11 +386,11 @@ pub fn stop_named(name: &str, p: &Paths) -> io::Result<()> {
 }
 pub fn start(p: &Paths) -> io::Result<()> { start_named(&current_name()?, p) }
 pub fn stop(p: &Paths) -> io::Result<()> {
-    if !exists() { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
+    if !exists()? { return Err(io::Error::new(io::ErrorKind::NotFound, "scheduled task is not installed")); }
     stop_named(&current_name()?, p)
 }
 pub fn delete(p: &Paths) -> io::Result<()> {
-    if !exists() { return Ok(()); }
+    if !exists()? { return Ok(()); }
     stop(p)?;
     remove_named(&current_name()?)?;
     match fs::remove_file(marker()) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
@@ -348,6 +399,71 @@ pub fn delete(p: &Paths) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The injected object exercises the production PowerShell query and Rust classifier.
+    // .NET method invocation also introduces the wrappers seen around COM failures.
+    const FAKE_SCHEDULER: &str = r#"
+function New-SchedulerService {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public class TestScheduler {
+    private readonly string scenario;
+    public TestScheduler(string scenario) { this.scenario = scenario; }
+    public void Connect() {
+        if (scenario == "connect-missing") throw new FileNotFoundException("connect-missing");
+    }
+    public TestScheduler GetFolder(string path) {
+        if (scenario == "folder-missing") throw new FileNotFoundException("folder-missing");
+        return this;
+    }
+    public object GetTask(string name) {
+        if (scenario == "missing") throw new FileNotFoundException("task-missing");
+        if (scenario == "wrapped-missing") throw new Exception("wrapper", new FileNotFoundException("task-missing"));
+        if (scenario == "denied") throw new UnauthorizedAccessException("task-denied");
+        return new object();
+    }
+}
+'@
+    return [TestScheduler]::new($env:REPOSUITE_TASK_QUERY)
+}
+"#;
+
+    #[test]
+    fn scheduler_query_runs_powershell_and_classifies_failures_by_scope() {
+        assert!(query_task("present", FAKE_SCHEDULER).unwrap());
+        assert!(!query_task("missing", FAKE_SCHEDULER).unwrap());
+        assert!(!query_task("wrapped-missing", FAKE_SCHEDULER).unwrap());
+        for (scenario, message) in [("denied", "task-denied"), ("connect-missing", "connect-missing"), ("folder-missing", "folder-missing")] {
+            let error = query_task(scenario, FAKE_SCHEDULER).unwrap_err();
+            assert!(error.to_string().contains(message), "{scenario}: {error}");
+        }
+    }
+
+    // Explicit opt-in: creates a uniquely named task in the real scheduler.
+    #[test]
+    #[ignore]
+    fn scheduler_query_live_missing_and_existing_task() {
+        let task = fresh_name().unwrap();
+        println!("Disposable scheduler task: {task}");
+        assert!(!query_task(&task, SCHEDULER_FACTORY).unwrap());
+        register(&task, &env::current_exe().unwrap(), "version", Mode::Logon, false, false).unwrap();
+        struct Cleanup(Option<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(task) = &self.0 {
+                    if let Err(error) = remove_named(task) {
+                        eprintln!("Failed to clean up scheduler task {task}: {error}");
+                    }
+                }
+            }
+        }
+        let mut cleanup = Cleanup(Some(task.clone()));
+        assert!(query_task(&task, SCHEDULER_FACTORY).unwrap());
+        remove_named(&task).unwrap();
+        cleanup.0 = None;
+        assert!(!query_task(&task, SCHEDULER_FACTORY).unwrap());
+    }
+
     #[test]
     fn xml_escapes_values_and_sets_required_options() {
         let s = xml(Path::new(r"C:\a & b\reposuite.exe"), "DOMAIN\\a<b", "supervise", Mode::Boot, true).unwrap();
@@ -480,7 +596,7 @@ mod tests {
         let bin = PathBuf::from(env::var_os("REPOSUITE_SERVICE_TEST_BIN").expect("fixture bin required"));
         let exe = bin.join("reposuite.exe");
         let p = super::super::paths();
-        assert!(!exists() && !active(&p) && !p.root.join("current-version").exists(), "an installation already exists");
+        assert!(!exists().unwrap() && !active(&p) && !p.root.join("current-version").exists(), "an installation already exists");
         struct Cleanup<'a>(&'a Paths);
         impl Drop for Cleanup<'_> { fn drop(&mut self) { let _ = delete(self.0); } }
         let _cleanup = Cleanup(&p);
@@ -493,7 +609,7 @@ mod tests {
         };
         for n in super::super::OWNED_BINS { let _ = fs::remove_file(bin.join(format!("{n}.exe.pid"))); }
         install(&exe).unwrap();
-        assert!(exists());
+        assert!(exists().unwrap());
         println!("install: task exists");
         cli("start");
         let mut handles = Vec::new();
@@ -542,7 +658,7 @@ mod tests {
         assert!(!active(&p));
         cli("start");
         cli("uninstall");
-        assert!(!exists() && !active(&p));
+        assert!(!exists().unwrap() && !active(&p));
         println!("uninstall: task absent and supervisor stopped");
     }
 }

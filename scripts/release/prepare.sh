@@ -35,8 +35,9 @@ cargo metadata --locked --no-deps --format-version 1 | node -e '
   });
 ' "$V"
 node -e '
-  if (require("./packages/linux-x64/package.json").version !== process.argv[1] ||
-      require("./package.json").optionalDependencies["@reposuite/linux-x64"] !== process.argv[1]) {
+  if (["linux-x64", "win32-x64"].some(platform =>
+      require(`./packages/${platform}/package.json`).version !== process.argv[1] ||
+      require("./package.json").optionalDependencies[`@reposuite/${platform}`] !== process.argv[1])) {
     console.error("prepare: platform package version mismatch");
     process.exit(1);
   }
