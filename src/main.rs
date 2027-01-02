@@ -1549,7 +1549,7 @@ fn record_activation(bin: &Path, version: &str) {
             }
             // Missing proof after public commit: degraded evidence, reported
             // loudly. Pending stays — the incoherent state never qualifies.
-            Err(_) => eprintln!("reposuite: warning — activation receipt write failed for {version}; rollback evidence degraded, the runtime itself is live"),
+            Err(e) => eprintln!("reposuite: warning — activation receipt write failed for {version}: {e}; rollback evidence degraded, the runtime itself is live"),
         }
     }
 }
