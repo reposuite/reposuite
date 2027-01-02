@@ -1496,11 +1496,36 @@ fn pending_marker(vdir: &Path) -> PathBuf { vdir.join(".pending") }
 // entry is unlinked, never followed, so no receipt write can land on a
 // foreign object through .pending/.activated.
 fn write_receipt(path: &Path, content: String) -> std::io::Result<()> {
-    let mut tmpname = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    tmpname.push(".writing");
-    let tmp = path.with_file_name(tmpname);
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)
+    // The temporary leaf itself is created EXCLUSIVELY: create_new never
+    // opens, truncates or follows a preexisting entry — a redirected or
+    // stale temp is a collision, never a write target. Only the ordinary
+    // invocation-owned temp is ever renamed into the final leaf, so no
+    // preexisting object can be modified through the receipt path and no
+    // redirected temp can be published as the receipt.
+    let base = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    for attempt in 0..8u32 {
+        let mut tmpname = base.clone();
+        tmpname.push(format!(".writing{attempt}"));
+        let tmp = path.with_file_name(tmpname);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let written = f.write_all(content.as_bytes());
+                drop(f);
+                match written {
+                    Ok(()) => return fs::rename(&tmp, path),
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+        "cannot allocate exclusive receipt temporary — repeated collisions; inspect the version directory manually"))
 }
 // Pre-mutation discriminator. Recorded before the first byte of any stage;
 // failure here must abort before any mutation — fail closed.
@@ -2839,6 +2864,47 @@ mod rollback_eligibility_tests {
         assert_eq!(fs::read(&foreign).unwrap(), b"foreign", "activation write never follows a redirect");
         let meta = fs::symlink_metadata(activation_marker(&vdir)).unwrap();
         assert!(meta.is_file() && !meta.file_type().is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_temp_leaf_is_never_written_through() {
+        use std::os::unix::fs::symlink;
+        let root = fixture("redirtemp");
+        let vdir = root.join("0.5.0");
+        fs::create_dir_all(&vdir).unwrap();
+        // A preexisting REDIRECTED temp entry must never be opened by the
+        // writer: the foreign target stays byte-untouched and publication
+        // still succeeds through a fresh exclusive allocation.
+        let foreign = root.join("foreign-temp-target");
+        fs::write(&foreign, b"foreign").unwrap();
+        symlink(&foreign, vdir.join(".pending.writing0")).unwrap();
+        record_pending(&vdir, "0.5.0");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign", "redirected temp never carries the write");
+        assert_eq!(fs::read_to_string(pending_marker(&vdir)).unwrap(), "version=0.5.0\n",
+            "publication still succeeds through a fresh exclusive temp");
+        // Same control for the activation writer.
+        symlink(&foreign, vdir.join(".activated.writing0")).unwrap();
+        record_activation(&vdir.join("bin"), "0.5.0");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign", "activation temp redirect never followed");
+        let meta = fs::symlink_metadata(activation_marker(&vdir)).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink(), "published receipt is an ordinary leaf");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_temp_collision_never_truncated() {
+        let root = fixture("staletemp");
+        let vdir = root.join("0.5.0");
+        fs::create_dir_all(&vdir).unwrap();
+        // A stale ORDINARY temp leftover is a collision — never truncated,
+        // never published; the writer allocates the next exclusive name.
+        fs::write(vdir.join(".pending.writing0"), b"stale-garbage").unwrap();
+        record_pending(&vdir, "0.5.0");
+        assert_eq!(fs::read(vdir.join(".pending.writing0")).unwrap(), b"stale-garbage",
+            "preexisting temp content untouched");
+        assert_eq!(fs::read_to_string(pending_marker(&vdir)).unwrap(), "version=0.5.0\n");
         fs::remove_dir_all(root).unwrap();
     }
 
