@@ -777,6 +777,12 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     if let Some(parent) = p.socket.parent() { mkdir700(parent); }
     check_ancestors(&p.gateway.join("store"));
     check_ancestors(p.socket.parent().unwrap());
+    // The same full admission gate as update handoff — a successful copy
+    // is not proof: the staged tree must be complete, exactly placed and
+    // byte-identical to this package before any service transition.
+    if !admit_version_tree(p, &p.versions.join(VERSION), VERSION) || !stage_reuse_ok(&p.versions.join(VERSION), &b) {
+        die("staged runtime failed pre-activation verification");
+    }
     apply_runtime(p, VERSION, &vdir, Activation::Setup, false);
     if quiet { return; }
     ok(&format!("setup complete (v{VERSION})"));
@@ -812,6 +818,11 @@ fn cmd_setup(p: &Paths, quiet: bool) {
     mkdir_gateway(&p.gateway.join("store"));
     mkdir_gateway(p.socket.parent().unwrap());
     service_windows::write_config(p).unwrap_or_else(|e| die(&format!("cannot write gateway configuration: {e}")));
+    // The same full admission gate as update handoff — copy success is not
+    // proof of a complete, exactly placed, byte-identical runtime.
+    if !admit_version_tree(p, &p.versions.join(VERSION), VERSION) || !stage_reuse_ok(&p.versions.join(VERSION), &bin) {
+        die("staged runtime failed pre-activation verification");
+    }
     apply_windows_runtime(p, VERSION, &vdir, false);
     if !quiet { ok(&format!("setup complete (v{VERSION})")); }
 }
@@ -1480,10 +1491,21 @@ fn expected_binaries() -> Vec<String> {
 }
 fn activation_marker(vdir: &Path) -> PathBuf { vdir.join(".activated") }
 fn pending_marker(vdir: &Path) -> PathBuf { vdir.join(".pending") }
+// Atomic no-follow receipt publication: same-directory temporary write
+// plus rename. Rename replaces the leaf itself — a preexisting redirected
+// entry is unlinked, never followed, so no receipt write can land on a
+// foreign object through .pending/.activated.
+fn write_receipt(path: &Path, content: String) -> std::io::Result<()> {
+    let mut tmpname = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    tmpname.push(".writing");
+    let tmp = path.with_file_name(tmpname);
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)
+}
 // Pre-mutation discriminator. Recorded before the first byte of any stage;
 // failure here must abort before any mutation — fail closed.
 fn record_pending(vdir: &Path, version: &str) {
-    fs::write(pending_marker(vdir), format!("version={version}\n"))
+    write_receipt(&pending_marker(vdir), format!("version={version}\n"))
         .unwrap_or_else(|e| die(&format!("cannot record pending-stage evidence: {e} — refusing to mutate")));
 }
 // Verified-live activation proof. Failure after public commit is degraded
@@ -1491,9 +1513,15 @@ fn record_pending(vdir: &Path, version: &str) {
 fn record_activation(bin: &Path, version: &str) {
     if let Some(vdir) = bin.parent() {
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        match fs::write(activation_marker(vdir), format!("version={version} activated_at={epoch}\n")) {
-            // Proof landed — the pending transition is complete.
-            Ok(()) => { let _ = fs::remove_file(pending_marker(vdir)); }
+        match write_receipt(&activation_marker(vdir), format!("version={version} activated_at={epoch}\n")) {
+            // Proof landed — the pending transition is complete only when
+            // the pending marker is actually gone; a cleanup failure leaves
+            // the incoherent coexistence, which never qualifies as proven.
+            Ok(()) => match fs::remove_file(pending_marker(vdir)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => eprintln!("reposuite: warning — activation proof written for {version} but pending-stage evidence could not be cleared: {e}; the coexisting state is never proven — remove {} manually", pending_marker(vdir).display()),
+            }
             // Missing proof after public commit: degraded evidence, reported
             // loudly. Pending stays — the incoherent state never qualifies.
             Err(_) => eprintln!("reposuite: warning — activation receipt write failed for {version}; rollback evidence degraded, the runtime itself is live"),
@@ -1519,7 +1547,13 @@ fn valid_activation(vdir: &Path, version: &str) -> bool {
     {
         if windows::reject_symlink(&marker).is_err() { return false; }
     }
-    if pending_marker(vdir).exists() { return false; }
+    match fs::symlink_metadata(pending_marker(vdir)) {
+        // Any entry in any form — even a dangling redirect — is incoherent.
+        Ok(_) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        // Ambiguous inspection is never proof of absence.
+        Err(_) => return false,
+    }
     let content = match fs::read_to_string(&marker) { Ok(c) => c, Err(_) => return false };
     let expected_prefix = format!("version={version} activated_at=");
     let Some(rest) = content.strip_prefix(&expected_prefix) else { return false };
@@ -1530,9 +1564,12 @@ fn valid_activation(vdir: &Path, version: &str) -> bool {
 // first mutation. If proof cannot be invalidated, mutation is refused —
 // otherwise an interruption would leave stale proof over mutated bytes.
 fn invalidate_for_mutation(vdir: &Path) {
-    if activation_marker(vdir).exists() {
-        fs::remove_file(activation_marker(vdir))
-            .unwrap_or_else(|e| die(&format!("cannot invalidate activation evidence: {e} — refusing to mutate")));
+    match fs::symlink_metadata(activation_marker(vdir)) {
+        // Present in any form — remove the leaf itself, never follow it.
+        Ok(_) => fs::remove_file(activation_marker(vdir))
+            .unwrap_or_else(|e| die(&format!("cannot invalidate activation evidence: {e} — refusing to mutate"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => die(&format!("cannot inspect activation evidence: {e} — refusing to mutate")),
     }
     let vname = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     record_pending(vdir, &vname);
@@ -1674,8 +1711,13 @@ fn retire_failed_stage(action_is_update: bool, fresh_stage: bool) -> bool {
 // Target-runtime precondition before activation: every required binary
 // present. Missing is explicit refusal — never repair-by-substitution.
 fn require_complete_target(bin: &Path) -> Result<(), &'static str> {
-    if !bin.join(bin_file("reposuite")).exists() {
-        return Err("target runtime is incomplete (missing reposuite CLI)");
+    // The one shared completeness predicate: EVERY required artifact —
+    // both daemons and the CLI — a real, ordinary, non-empty file.
+    for f in expected_binaries() {
+        match fs::symlink_metadata(bin.join(&f)) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() > 0 => (),
+            _ => return Err("target runtime is incomplete — every required binary (gateway, relay, CLI) must be a real non-empty file"),
+        }
     }
     Ok(())
 }
@@ -2755,13 +2797,105 @@ mod rollback_eligibility_tests {
     }
 
     #[test]
-    fn missing_cli_is_explicit_refusal() {
+    fn incomplete_target_matrix_is_explicit_refusal() {
         let root = fixture("missingcli");
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        assert!(require_complete_target(&bin).is_err(), "missing CLI refuses before mutation");
+        assert!(require_complete_target(&bin).is_err(), "empty target refuses");
         write_real_file(&bin.join(bin_file("reposuite")), b"x");
-        assert!(require_complete_target(&bin).is_ok());
+        assert!(require_complete_target(&bin).is_err(),
+            "CLI-only is NOT a complete target — daemons required");
+        // Every required artifact present but one empty — still not a runtime.
+        for f in expected_binaries() {
+            write_real_file(&bin.join(&f), b"x");
+        }
+        fs::write(bin.join(expected_binaries().iter().next().unwrap()), b"").unwrap();
+        assert!(require_complete_target(&bin).is_err(), "an empty artifact is not a runtime");
+        write_real_file(&bin.join(expected_binaries().iter().next().unwrap()), b"x");
+        assert!(require_complete_target(&bin).is_ok(), "all three real non-empty artifacts pass");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_writer_replaces_redirect_without_following() {
+        use std::os::unix::fs::symlink;
+        let root = fixture("redirwrite");
+        let vdir = root.join("0.5.0");
+        fs::create_dir_all(&vdir).unwrap();
+        // A preexisting redirected .pending must never carry the write to
+        // its foreign target — rename replaces the leaf itself.
+        let foreign = root.join("foreign-target");
+        fs::write(&foreign, b"foreign").unwrap();
+        symlink(&foreign, pending_marker(&vdir)).unwrap();
+        record_pending(&vdir, "0.5.0");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign", "foreign object untouched");
+        let meta = fs::symlink_metadata(pending_marker(&vdir)).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink(), "receipt is now an ordinary leaf");
+        assert_eq!(fs::read_to_string(pending_marker(&vdir)).unwrap(), "version=0.5.0\n");
+        // Same for the activation receipt.
+        symlink(&foreign, activation_marker(&vdir)).unwrap();
+        record_activation(&vdir.join("bin"), "0.5.0");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign", "activation write never follows a redirect");
+        let meta = fs::symlink_metadata(activation_marker(&vdir)).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_pending_is_never_absent() {
+        use std::os::unix::fs::symlink;
+        let root = fixture("danglepending");
+        let vdir = root.join("0.5.0");
+        fs::create_dir_all(&vdir).unwrap();
+        fs::write(activation_marker(&vdir), "version=0.5.0 activated_at=1700000000\n").unwrap();
+        // A DANGLING redirect — exists() would report it absent; strict
+        // inspection must still refuse proof.
+        symlink(root.join("nonexistent-target"), pending_marker(&vdir)).unwrap();
+        assert!(!valid_activation(&vdir, "0.5.0"), "dangling pending is incoherent, never proof");
+        fs::remove_file(pending_marker(&vdir)).unwrap();
+        assert!(valid_activation(&vdir, "0.5.0"), "explicitly absent pending passes");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn activation_with_unclearable_pending_never_proves() {
+        let root = fixture("unclearable");
+        let vdir = root.join("0.5.0");
+        fs::create_dir_all(&vdir).unwrap();
+        // Pending as a DIRECTORY — remove_file cannot clear it. The write
+        // itself succeeds and does not panic, but the coexisting state
+        // must never qualify as proven.
+        fs::create_dir(pending_marker(&vdir)).unwrap();
+        record_activation(&vdir.join("bin"), "0.5.0");
+        assert!(fs::symlink_metadata(activation_marker(&vdir)).is_ok(), "proof write landed");
+        assert!(!valid_activation(&vdir, "0.5.0"), "uncleared pending keeps the state unproven");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_tree_admission_matrix() {
+        let root = fixture("stagematrix");
+        let pkg = root.join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        for f in OWNED_BINS { write_real_file(&pkg.join(bin_file(f)), b"daemon-bytes"); }
+        let vdir = root.join("0.5.0");
+        let bin = vdir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // CLI-only stage — missing daemons refuse admission.
+        fs::copy(env::current_exe().unwrap(), bin.join(bin_file("reposuite"))).unwrap();
+        assert!(!version_complete(&vdir), "CLI-only stage is incomplete");
+        assert!(!stage_reuse_ok(&vdir, &pkg), "CLI-only never reuses");
+        // Complete byte-identical stage passes both predicates.
+        for f in OWNED_BINS {
+            fs::copy(pkg.join(bin_file(f)), bin.join(bin_file(f))).unwrap();
+        }
+        assert!(version_complete(&vdir), "complete staged tree admits");
+        assert!(stage_reuse_ok(&vdir, &pkg), "byte-identical complete stage reuses");
+        // Foreign bytes in one daemon refuse reuse.
+        fs::write(bin.join(bin_file(OWNED_BINS[0])), b"tampered").unwrap();
+        assert!(!stage_reuse_ok(&vdir, &pkg), "substituted bytes never reuse");
         fs::remove_dir_all(root).unwrap();
     }
 
